@@ -1,184 +1,206 @@
 namespace bloodtable
 
-priv fn gui_apply_filter(mut s: GuiState) {
-    let raw = s.filter_text.trim()
-    if raw.is_empty() {
-        s.active_filter = .None
-        s.filtered_rows = .None
-        let base_rc = match s.data {
-            .Csv { ds } => ds.row_count,
-            .Table { rows, .. } => rows.len(),
-            .Parquet { stats, .. } => stats.len(),
-        }
-        s.row_count = base_rc
-        s.vlist = make_vlist(base_rc, GUI_DEFAULT_VIEW_H)
-        s.selected_row = 0u64
-        s.status_note = "Filter cleared"
-        return
-    }
-    let pred = parse_predicate(raw) catch {
-        BloodTableError { message, .. } => {
-            s.status_note = "Filter error: ${message}"
+priv fn gui_apply_filter(mut s: GuiState, clear: bool) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let raw = if clear { "" } else { s.filter_text.trim() }
+    let filter: Option<str> = if raw.is_empty() { .None } else { .Some(raw.clone()) }
+    if s.data is .Parquet { bytes } {
+        if clear {
+            s.active_filter = .None
+            s.filter_text = ""
+            s.status_note = ""
             return
         }
-    }
-    match s.data {
-        .Csv { ds } => {
-            let q = ds.query(.Some(pred), .None, [], 0u64, s.budget.max_rows_cli) catch {
-                BloodTableError { message, .. } => {
-                    s.status_note = "Filter error: ${message}"
-                    return
-                }
-            }
-            let rc = q.slice.rows.len()
-            s.active_filter = .Some(raw)
-            s.filtered_rows = .Some(q.slice.rows)
-            s.row_count = rc
-            s.vlist = make_vlist(rc, GUI_DEFAULT_VIEW_H)
-            s.selected_row = 0u64
-            s.status_note = "Matched ${q.matched_count} row(s) (showing ${rc})"
+        let pred: Option<QueryPredicate> = match filter {
+            .Some(text) => .Some(parse_predicate(text)?),
+            .None => .None,
         }
-        .Table { info, rows, .. } => {
-            let col_idx: Option<u64> = .None
-            for i in 0..info.columns.len() {
-                if info.columns[i].name == pred.column {
-                    col_idx = .Some(i)
-                    break
-                }
-            }
-            let .Some(ci) = col_idx else {
-                s.status_note = "Filter error: unknown column '${pred.column}'"
-                return
-            }
-            let out: Vec<Vec<str>> = []
-            for r in rows {
-                let cell = if ci < r.len() { r[ci] } else { "" }
-                if eval_cell_predicate(cell, pred.op, pred.value, pred.quoted) {
-                    out.push(r.clone())
-                }
-            }
-            let rc = out.len()
-            s.active_filter = .Some(raw)
-            s.filtered_rows = .Some(out)
-            s.row_count = rc
-            s.vlist = make_vlist(rc, GUI_DEFAULT_VIEW_H)
-            s.selected_row = 0u64
-            s.status_note = "Filtered loaded window: ${rc} matching row(s)"
-        }
-        .Parquet { .. } => {
-            s.status_note = "Parquet row filtering requires CLI/MCP query_dataset with --sum in v1"
-        }
-    }
-}
-
-priv fn gui_select_and_scroll(mut s: GuiState, target_row: u64) {
-    if s.row_count == 0u64 {
-        s.selected_row = 0u64
+        let col = s.sum_column.trim()
+        if col.is_empty() { fail bt_err(.InvalidArgs, "Enter an integer column to sum") }
+        let q = parquet_filter_sum_bytes(s.path, bytes.view_of(), pred, .Some(col.clone()))?
+        let total = match q.sum_value { .Some(v) => v.clone(), .None => "null" }
+        s.status_note = "${q.matched_count} matched · sum(${col}) = ${total}"
+        s.active_filter = move filter
         return
     }
-    let clamped = if target_row >= s.row_count { s.row_count - 1u64 } else { target_row }
-    s.selected_row = clamped
-    let row_u = ui.engine.units(GUI_ROW_H)
-    let _ = s.vlist.scroll_to(clamped.to_i64() * row_u)
+    if raw.is_empty() && s.active_filter is .None { return }
+    let col = s.col_offset
+    let width = s.cols_per_page
+    gui_load_page(mut s, 0u64, col, width, move filter)?
+    if clear { s.filter_text = "" }
+    s.selected_row = 0u64
+    s.status_note = ""
 }
 
-pub fn gui_update_pure(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) {
-    match move msg {
-        .RowDelta { delta } => {
-            let cur = s.selected_row.to_i64() + delta
-            let next = if cur < 0i64 { 0u64 } else { cur.to_u64() }
-            gui_select_and_scroll(mut s, next)
+priv fn gui_compute_stats(s: GuiState) -> Vec<ColumnStats> needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let out: Vec<ColumnStats> = []
+    let end = gui_visible_col_end(s)
+    if s.data is .Csv { ds } { return ds.stats_range(s.col_offset, end)? }
+    if s.col_offset == 0u64 && end == gui_column_count(s) {
+        if s.data is .Sqlite {
+            let path = s.scope.check_path(s.path)?
+            return sqlite_all_column_stats(path, .Some(s.base_info.table_name.clone()), s.budget)?
         }
-        .PageDelta { delta } => {
-            let cur = s.selected_row.to_i64() + delta * 18i64
-            let next = if cur < 0i64 { 0u64 } else { cur.to_u64() }
-            gui_select_and_scroll(mut s, next)
+        if s.data is .Arrow { bytes, .. } {
+            return arrow_all_column_stats_bytes(s.path, bytes.view_of(), s.base_info.format, s.budget)?
         }
-        .JumpTop => gui_select_and_scroll(mut s, 0u64)
-        .JumpBottom => {
-            let last = if s.row_count > 0u64 { s.row_count - 1u64 } else { 0u64 }
-            gui_select_and_scroll(mut s, last)
-        }
-        .SelectRow { row } => {
-            if row < s.row_count {
-                s.selected_row = row
+    }
+    for i in s.col_offset..end {
+        let name = s.base_info.columns[i].name
+        let stat = match s.data {
+            .Csv { .. } => continue,
+            .Sqlite => {
+                let path = s.scope.check_path(s.path)?
+                sqlite_column_stats(path, .Some(s.base_info.table_name.clone()), name, s.budget)?
             }
-        }
-        .ColPagePrev => {
-            if s.col_offset >= s.cols_per_page {
-                s.col_offset -= s.cols_per_page
-            } else {
-                s.col_offset = 0u64
-            }
-        }
-        .ColPageNext => {
-            let total = gui_column_count(s)
-            if s.col_offset + s.cols_per_page < total {
-                s.col_offset += s.cols_per_page
-            }
-        }
-        .FilterChanged { text } => {
-            s.filter_text = text
-        }
-        .ApplyFilter => {
-            gui_apply_filter(mut s)
-        }
-        .ClearFilter => {
-            s.filter_text = ""
-            gui_apply_filter(mut s)
-        }
-        .SwitchNextTable => ()
-        .SetMode { mode } => {
-            s.mode = mode
-            if mode is .SchemaStats {
-                if s.data is .Csv { ds } {
-                    if s.csv_stats.len() == 0u64 {
-                        let out: Vec<ColumnStats> = []
-                        let failed = 0u64
-                        let cap = std.num.min(ds.columns.len(), 64u64)
-                        for ci in 0..cap {
-                            let s_res = try ds.column_stats_at(ci, ds.columns[ci].name)
-                            match s_res {
-                                .Ok(cs) => out.push(cs),
-                                .Err(_) => failed += 1u64,
-                            }
-                        }
-                        s.csv_stats = out
-                        if ds.columns.len() > 64u64 {
-                            s.status_note = "Showing stats for first 64 of ${ds.columns.len()} columns (${failed} failed)"
-                        } else if failed > 0u64 {
-                            s.status_note = "Computed stats for ${s.csv_stats.len()} columns (${failed} failed)"
-                        }
+            .Arrow { bytes, key } => {
+                for j in 0..i {
+                    if s.base_info.columns[j].name == name {
+                        fail bt_err(.Unsupported, "Ambiguous Arrow column '${name}'")
                     }
                 }
+                arrow_column_stats_bytes(s.path, bytes.view_of(), s.base_info.format, name, s.budget, key)?
+            }
+            .Parquet { bytes } => parquet_column_stats_bytes(s.path, bytes.view_of(), name)?,
+        }
+        out.push(stat)
+    }
+    out
+}
+
+priv fn gui_stats(mut s: GuiState) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    s.mode = .SchemaStats
+    if s.stats is .None {
+        let stats = gui_compute_stats(s)?
+        s.stats = .Some(stats)
+    }
+    s.status_note = "Statistics for all rows"
+}
+
+priv fn gui_columns(mut s: GuiState, col: u64, width: u64) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let refresh_stats = s.mode is .SchemaStats && s.stats is .Some(_)
+    if s.data is .Parquet {
+        s.stats = .None
+        s.col_offset = col
+        s.cols_per_page = width
+    } else {
+        let offset = s.vlist.offset()
+        let first = s.first_row
+        let filter = s.active_filter.clone()
+        gui_load_page(mut s, first, col, width, move filter)?
+        let _ = s.vlist.scroll_to(offset)
+    }
+    if refresh_stats { gui_stats(mut s)? }
+}
+
+pub fn gui_resize(mut s: GuiState, w: f32, h: f32) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let height = if h > 168.0 { h - 140.0 } else { GUI_ROW_H }
+    if s.width == w && s.view_h == height { return }
+    let width = if w < 500.0 { 2u64 } else if w < 860.0 { 3u64 } else { GUI_COLS_PER_PAGE }
+    if width != s.cols_per_page {
+        let col = s.col_offset
+        gui_columns(mut s, col, width)?
+    }
+    s.width = w
+    s.view_h = height
+    let offset = s.vlist.offset()
+    s.vlist = make_vlist(s.rows.len(), height)
+    let _ = s.vlist.scroll_to(offset)
+}
+
+priv fn gui_visible_rows(s: GuiState) -> u64 {
+    std.num.max(1u64, (ui.engine.units(s.view_h) / ui.engine.units(GUI_ROW_H)).to_u64())
+}
+
+// Rebase before the viewport would run off the physical list. The overlap
+// avoids an engine read on every wheel event near the page boundary.
+priv fn gui_ensure_row(mut s: GuiState, row: u64) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let len = s.rows.len()
+    let end = s.first_row + len
+    if row >= s.first_row && row < end && (row + gui_visible_rows(s) < end || (!s.more_rows && end == s.row_count)) { return }
+    let margin = s.page_size / 4u64
+    let first = if row > margin { row - margin } else { 0u64 }
+    if !s.more_rows && first + s.page_size > s.row_count {
+        first = if s.row_count > s.page_size { s.row_count - s.page_size } else { 0u64 }
+    }
+    if first != s.first_row {
+        let col = s.col_offset
+        let width = s.cols_per_page
+        let filter = s.active_filter.clone()
+        gui_load_page(mut s, first, col, width, move filter)?
+    }
+}
+
+pub fn gui_scroll(mut s: GuiState, dy: f32) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    if s.row_count == 0u64 { return }
+    let unit = ui.engine.units(GUI_ROW_H)
+    let y = std.num.max(0i64, s.first_row.to_i64() * unit + s.vlist.offset() + ui.engine.units(dy))
+    let last = if s.more_rows { s.row_count } else { s.row_count - 1u64 }
+    let row = std.num.min(last, (y / unit).to_u64())
+    gui_ensure_row(mut s, row)?
+    let _ = s.vlist.scroll_to(y - s.first_row.to_i64() * unit)
+}
+
+priv fn gui_select(mut s: GuiState, target: i64) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    if s.row_count == 0u64 { return }
+    let last = if s.more_rows { s.row_count } else { s.row_count - 1u64 }
+    let row = std.num.min(last, std.num.max(0i64, target).to_u64())
+    if row < s.first_row || row >= s.first_row + s.rows.len() { gui_ensure_row(mut s, row)? }
+    s.selected_row = std.num.min(row, s.row_count - 1u64)
+    let unit = ui.engine.units(GUI_ROW_H)
+    let top = (s.selected_row - s.first_row).to_i64() * unit
+    let height = ui.engine.units(s.view_h)
+    if top < s.vlist.offset() {
+        let _ = s.vlist.scroll_to(top)
+    } else if top + unit > s.vlist.offset() + height {
+        let _ = s.vlist.scroll_to(top + unit - height)
+    }
+}
+
+priv fn gui_update(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let cur = s.selected_row.to_i64()
+    let page = gui_visible_rows(s).to_i64()
+    let col = s.col_offset
+    let width = s.cols_per_page
+    match move msg {
+        .RowDelta { delta } => gui_select(mut s, cur + delta)?
+        .PageDelta { delta } => gui_select(mut s, cur + page * delta)?
+        .JumpTop => gui_select(mut s, 0i64)?
+        .JumpBottom => gui_select(mut s, std.i64.MAX)?
+        .SelectRow { row } => { if row < s.row_count { s.selected_row = row } }
+        .WheelScroll { dy } => gui_scroll(mut s, dy)?
+        .ColPagePrev => {
+            if col > 0u64 { gui_columns(mut s, if col >= width { col - width } else { 0u64 }, width)? }
+        }
+        .ColPageNext => {
+            if col + width < gui_column_count(s) { gui_columns(mut s, col + width, width)? }
+        }
+        .FilterChanged { text } => s.filter_text = text
+        .SumChanged { text } => s.sum_column = text
+        .ApplyFilter => gui_apply_filter(mut s, false)?
+        .ClearFilter => { if s.active_filter is .Some(_) { gui_apply_filter(mut s, true)? } }
+        .SetMode { mode } => {
+            if mode is .SchemaStats {
+                gui_stats(mut s)?
+            } else if !(s.data is .Parquet) {
+                s.mode = .Grid
+                s.status_note = ""
             }
         }
-        .WheelScroll { dy } => {
-            let _ = s.vlist.scroll_by(dy)
+        .SwitchNextTable => {
+            let nt = s.base_info.tables.len()
+            if nt > 1u64 && s.data is .Sqlite {
+                let next = s.base_info.tables[(s.table_index + 1u64) % nt].name.clone()
+                let reloaded = gui_load_initial(s.path, .Some(next), s.scope, s.budget)?
+                gui_resize(mut reloaded, s.width, s.view_h + 140.0)?
+                s = move reloaded
+            }
         }
-        .FocusFilter => {
-            cmds.focus(ui.key("root").child("filterbar").child("filter_input"))
-        }
+        .FocusFilter => cmds.focus(ui.key("root").child("filterbar").child("filter_input"))
     }
 }
 
 pub fn gui_update_live(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) needs { std.sys.Fs, std.sys.Random } {
-    match move msg {
-        .SwitchNextTable => {
-            let nt = s.base_info.tables.len()
-            if nt > 1u64 && s.base_info.format is .Sqlite {
-                let next_idx = (s.table_index + 1u64) % nt
-                let next_name = s.base_info.tables[next_idx].name.clone()
-                let reloaded = gui_load_initial(s.path, .Some(next_name), s.scope, s.budget) catch {
-                    BloodTableError { message, .. } => {
-                        s.status_note = "Failed switching table: ${message}"
-                        return
-                    }
-                }
-                s = move reloaded
-                s.table_index = next_idx
-            }
-        }
-        other => gui_update_pure(mut s, move other, mut cmds)
+    gui_update(mut s, move msg, mut cmds) catch {
+        BloodTableError { kind, message } => s.status_note = "Error [${ErrorKind.label(kind)}] ${message}",
     }
 }

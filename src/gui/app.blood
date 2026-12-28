@@ -43,6 +43,11 @@ pub fn run_gui_open(
                     pump = r.poll_and_begin_route()
                 }
                 .Draw { slot } => {
+                    if r.window(ui.app.MAIN) is .Some(info) {
+                        gui_resize(mut state, info.w, info.h) catch {
+                            BloodTableError { message, .. } => state.status_note = "Error: ${message}",
+                        }
+                    }
                     let leased = r.take_slot(slot)
                     if move leased is .Some(lw) {
                         defer r.restore_slot(slot, move lw)

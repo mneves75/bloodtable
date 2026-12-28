@@ -25,39 +25,47 @@ pub enum GuiMsg {
     SwitchNextTable
     SetMode { mode: GuiMode }
     WheelScroll { dy: f32 }
+    SumChanged { text: str }
     FocusFilter
 }
 
 pub enum GuiData {
     Csv { ds: CsvDataset }
-    Table { format: DatasetFormat, info: DatasetInfo, rows: Vec<Vec<str>>, stats: Vec<ColumnStats> }
-    Parquet { info: DatasetInfo, stats: Vec<ColumnStats> }
+    Sqlite
+    Arrow { bytes: std.bytes.Bytes, key: std.crypto.SipKey }
+    Parquet { bytes: std.bytes.Bytes }
 }
 
 pub struct GuiState {
     pub path: str
     pub scope: RootScope
     pub budget: SafetyBudget
-    pub mode: GuiMode
+    pub mode: GuiMode = .Grid
     pub data: GuiData
     pub base_info: DatasetInfo
     pub vlist: ui.VList
-    pub row_count: u64
-    pub col_offset: u64
-    pub cols_per_page: u64
-    pub selected_row: u64
-    pub filter_text: str
-    pub active_filter: Option<str>
-    pub filtered_rows: Option<Vec<Vec<str>>>
-    pub csv_stats: Vec<ColumnStats>
-    pub table_index: u64
-    pub status_note: str
+    pub view_h: f32 = GUI_DEFAULT_VIEW_H
+    pub width: f32 = 1280.0
+    // Absolute indices stay independent of the bounded physical list.
+    pub first_row: u64 = 0u64
+    pub page_size: u64 = 0u64
+    pub rows: Vec<Vec<str>> = []
+    pub row_count: u64 = 0u64
+    pub more_rows: bool = false
+    pub col_offset: u64 = 0u64
+    pub cols_per_page: u64 = GUI_COLS_PER_PAGE
+    pub selected_row: u64 = 0u64
+    pub filter_text: str = ""
+    pub sum_column: str = ""
+    pub active_filter: Option<str> = .None
+    pub stats: Option<Vec<ColumnStats>> = .None
+    pub table_index: u64 = 0u64
+    pub status_note: str = ""
 }
 
 pub fn make_vlist(row_count: u64, view_h: f32) -> ui.VList {
-    let row_u = ui.engine.units(GUI_ROW_H)
-    let heights: Vec<i64> = Vec.filled<i64>(row_count, row_u)
-    let heads: Vec<bool> = Vec.filled<bool>(row_count, false)
+    let heights = Vec.filled<i64>(row_count, ui.engine.units(GUI_ROW_H))
+    let heads = Vec.filled<bool>(row_count, false)
     ui.VList.from(row_count, 0u64, heights, heads, view_h, 4.0)
 }
 
@@ -66,90 +74,128 @@ pub fn gui_column_count(s: GuiState) -> u64 {
 }
 
 pub fn gui_visible_col_end(s: GuiState) -> u64 {
-    let total = gui_column_count(s)
-    if total == 0u64 { return 0u64 }
-    let end = s.col_offset + s.cols_per_page
-    if end < total { end } else { total }
-}
-
-/// Fetches a contiguous visible window in ONE engine call (shared by `gui_draw` and `bench-ui`).
-pub fn gui_window_rows(s: GuiState, first: u64, count: u64) -> Vec<Vec<str>> {
-    if count == 0u64 { return [] }
-    if s.filtered_rows is .Some(fr) {
-        let out: Vec<Vec<str>> = []
-        let end = std.num.min(first + count, fr.len())
-        for i in first..end {
-            out.push(fr[i].clone())
-        }
-        return out
-    }
-    match s.data {
-        .Csv { ds } => {
-            let sl = ds.sample_rows(first, count, []) catch { _ => return [] }
-            sl.rows
-        }
-        .Table { rows, .. } => {
-            let out: Vec<Vec<str>> = []
-            let end = std.num.min(first + count, rows.len())
-            for i in first..end {
-                out.push(rows[i].clone())
-            }
-            out
-        }
-        .Parquet { .. } => []
-    }
+    std.num.min(gui_column_count(s), s.col_offset + s.cols_per_page)
 }
 
 pub fn gui_cell_row_at(s: GuiState, row_idx: u64) -> Vec<str> {
-    let w = gui_window_rows(s, row_idx, 1u64)
-    if w.len() > 0u64 { w[0].clone() } else { [] }
+    if row_idx < s.first_row || row_idx >= s.first_row + s.rows.len() { return [] }
+    s.rows[row_idx - s.first_row].clone()
 }
 
-pub fn gui_build_state_from_csv(path: str, move ds: CsvDataset, scope: RootScope, budget: SafetyBudget) -> GuiState {
+/// Fetch a projected page before changing the selection, filter or scroll position.
+priv fn gui_fetch(
+    s: GuiState, first: u64, col: u64, width: u64, filter: Option<str>,
+) -> RowSlice needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let pred: Option<QueryPredicate> = match filter {
+        .Some(raw) => .Some(parse_predicate(raw)?),
+        .None => .None,
+    }
+    let end = std.num.min(col + width, gui_column_count(s))
+    let names: Vec<str> = []
+    // Named projections resolve the first occurrence. Preserve ordinal identity
+    // for duplicate headers by slicing those pages after a bounded full row read.
+    let by_ordinal = false
+    for i in col..end {
+        let name = s.base_info.columns[i].name
+        for j in 0..i {
+            if s.base_info.columns[j].name == name { by_ordinal = true; break }
+        }
+        if by_ordinal { names.clear(); break }
+        names.push(name.clone())
+    }
+    let ncols = if by_ordinal { gui_column_count(s) } else { names.len() }
+    let b = s.budget
+    let cells = b.max_result_bytes / std.num.max(1u64, b.max_cell_bytes)
+    let limit = std.num.min(std.num.min(128u64, b.max_rows_cli), cells / std.num.max(ncols, 1u64))
+    if limit == 0u64 { fail bt_err(.Budget, "Row is wider than the page budget") }
+    let cols = names.view_of()
+    let sl = match s.data {
+        .Csv { ds } => {
+            if pred is .Some(_) {
+                let q = ds.query(pred, .None, cols, first, limit)?
+                q.slice
+            } else {
+                ds.sample_rows(first, limit, cols)?
+            }
+        }
+        .Sqlite => {
+            let path = s.scope.check_path(s.path)?
+            let tbl: Option<str> = .Some(s.base_info.table_name.clone())
+            if pred is .Some(_) {
+                let q = sqlite_query(path, tbl, .None, pred, .None, cols, first, limit, b)?
+                q.slice
+            } else {
+                sqlite_sample_rows(path, tbl, cols, first, limit, b)?
+            }
+        }
+        .Arrow { bytes, key } => {
+            let fmt = s.base_info.format
+            if pred is .Some(_) {
+                let q = arrow_query_bytes(s.path, bytes.view_of(), fmt, pred, .None, cols, first, limit, b, key)?
+                q.slice
+            } else {
+                arrow_sample_rows_bytes(s.path, bytes.view_of(), fmt, cols, first, limit, b, key)?
+            }
+        }
+        .Parquet { .. } => fail bt_err(.Unsupported, PARQUET_V1_LIMIT_NOTE),
+    }
+    if first > 0u64 && sl.rows.len() == 0u64 {
+        fail bt_err(.Io, "Row unavailable. Reopen the dataset to refresh it.")
+    }
+    if by_ordinal {
+        let projected: Vec<Vec<str>> = []
+        for r in sl.rows {
+            let row: Vec<str> = []
+            for i in col..end { row.push(r[i].clone()) }
+            projected.push(row)
+        }
+        sl.rows = projected
+    }
+    sl
+}
+
+pub fn gui_load_page(
+    mut s: GuiState, first: u64, col: u64, width: u64, move filter: Option<str>,
+) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let sl = gui_fetch(s, first, col, width, filter)?
+    let seen = first + sl.rows.len()
+    s.more_rows = sl.total_rows is .None && sl.truncated
+    s.row_count = match sl.total_rows {
+        .Some(total) => total,
+        .None => seen,
+    }
+    s.first_row = first
+    s.page_size = sl.limit
+    s.rows = sl.rows
+    s.active_filter = move filter
+    if s.col_offset != col || s.cols_per_page != width { s.stats = .None }
+    s.col_offset = col
+    s.cols_per_page = width
+    s.vlist = make_vlist(s.rows.len(), s.view_h)
+}
+
+priv fn gui_start(
+    path: str, move data: GuiData, move info: DatasetInfo, scope: RootScope, budget: SafetyBudget,
+) -> GuiState needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let s = GuiState {
+        path: path.clone(), scope: scope.clone(), budget, data, base_info: info,
+        vlist: make_vlist(0u64, GUI_DEFAULT_VIEW_H),
+    }
+    for i in 0..s.base_info.tables.len() {
+        if s.base_info.tables[i].name == s.base_info.table_name { s.table_index = i; break }
+    }
+    if s.data is .Parquet {
+        s.mode = .SchemaStats
+    } else {
+        gui_load_page(mut s, 0u64, 0u64, GUI_COLS_PER_PAGE, .None)?
+    }
+    s
+}
+
+pub fn gui_build_state_from_csv(path: str, move ds: CsvDataset, scope: RootScope, budget: SafetyBudget)
+    -> GuiState needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
     let info = ds.info()
-    let rc = ds.row_count
-    GuiState {
-        path: path.clone(),
-        scope: scope.clone(),
-        budget,
-        mode: .Grid,
-        data: .Csv { ds },
-        base_info: info.clone(),
-        vlist: make_vlist(rc, GUI_DEFAULT_VIEW_H),
-        row_count: rc,
-        col_offset: 0u64,
-        cols_per_page: GUI_COLS_PER_PAGE,
-        selected_row: 0u64,
-        filter_text: "",
-        active_filter: .None,
-        filtered_rows: .None,
-        csv_stats: [],
-        table_index: 0u64,
-        status_note: "Loaded ${rc} CSV rows (sparse index stride ${CSV_INDEX_STRIDE})",
-    }
-}
-
-pub fn gui_build_state_from_parquet(path: str, info: DatasetInfo, move stats: Vec<ColumnStats>, scope: RootScope, budget: SafetyBudget) -> GuiState {
-    let rc = stats.len()
-    GuiState {
-        path: path.clone(),
-        scope: scope.clone(),
-        budget,
-        mode: .SchemaStats,
-        data: .Parquet { info: info.clone(), stats },
-        base_info: info.clone(),
-        vlist: make_vlist(rc, GUI_DEFAULT_VIEW_H),
-        row_count: rc,
-        col_offset: 0u64,
-        cols_per_page: GUI_COLS_PER_PAGE,
-        selected_row: 0u64,
-        filter_text: "",
-        active_filter: .None,
-        filtered_rows: .None,
-        csv_stats: [],
-        table_index: 0u64,
-        status_note: PARQUET_V1_LIMIT_NOTE,
-    }
+    gui_start(path, .Csv { ds }, move info, scope, budget)?
 }
 
 pub fn gui_load_initial(
@@ -168,107 +214,22 @@ pub fn gui_load_initial(
             let st = std.sys.Fs.lstat(resolved) catch { _ => fail bt_err(.Io, "cannot stat '${resolved}'") }
             let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
             let ds = CsvDataset.from_owned(resolved, move data, fmt, budget, key, st.len, st.modified.ns)?
-            gui_build_state_from_csv(resolved, move ds, scope, budget)
+            gui_build_state_from_csv(resolved, move ds, scope, budget)?
         }
         .Parquet => {
             let raw = read_file_bounded_nofollow(resolved, budget)?
             let info = parquet_inspect_bytes(resolved, raw.view_of())?
-            let stats: Vec<ColumnStats> = []
-            for c in info.columns {
-                let s_res = try parquet_column_stats_bytes(resolved, raw.view_of(), c.name)
-                match s_res {
-                    .Ok(cs) => stats.push(cs),
-                    .Err(BloodTableError { message, .. }) => {
-                        stats.push(ColumnStats {
-                            name: c.name.clone(),
-                            inferred_type: c.type_label.clone(),
-                            count: 0u64,
-                            nulls: 0u64,
-                            min_value: "unsupported",
-                            max_value: truncate_utf8(message, 80u64),
-                            sum_value: .None,
-                        })
-                    }
-                }
-            }
-            gui_build_state_from_parquet(resolved, info, move stats, scope, budget)
+            gui_start(resolved, .Parquet { bytes: raw }, move info, scope, budget)?
         }
         .Sqlite => {
             let info = sqlite_inspect(resolved, table_opt, budget)?
-            let sl = sqlite_sample_rows(resolved, .Some(info.table_name.clone()), [], 0u64, budget.max_rows_cli, budget)?
-            let stats: Vec<ColumnStats> = []
-            for c in info.columns {
-                if stats.len() < 64u64 {
-                    let cs_opt: Option<ColumnStats> = try sqlite_column_stats(resolved, .Some(info.table_name.clone()), c.name, budget)
-                    if cs_opt is .Some(cs) {
-                        stats.push(cs)
-                    }
-                }
-            }
-            let rc = sl.rows.len()
-            let t_idx = 0u64
-            for i in 0..info.tables.len() {
-                if info.tables[i].name == info.table_name { t_idx = i; break }
-            }
-            let total_note = match info.row_count {
-                .Some(n) => "Showing first ${rc} of ${n} rows (table '${info.table_name}')",
-                .None => "Showing ${rc} rows (table '${info.table_name}')",
-            }
-            let sq_note = if info.columns.len() > 64u64 {
-                "${total_note} | stats capped at first 64 cols"
-            } else {
-                total_note
-            }
-            GuiState {
-                path: resolved,
-                scope: scope.clone(),
-                budget,
-                mode: .Grid,
-                data: .Table { format: .Sqlite, info: info.clone(), rows: sl.rows, stats },
-                base_info: info.clone(),
-                vlist: make_vlist(rc, GUI_DEFAULT_VIEW_H),
-                row_count: rc,
-                col_offset: 0u64,
-                cols_per_page: GUI_COLS_PER_PAGE,
-                selected_row: 0u64,
-                filter_text: "",
-                active_filter: .None,
-                filtered_rows: .None,
-                csv_stats: [],
-                table_index: t_idx,
-                status_note: sq_note,
-            }
+            gui_start(resolved, .Sqlite, move info, scope, budget)?
         }
         .ArrowFile | .ArrowStream => {
             let raw = read_file_bounded_nofollow(resolved, budget)?
             let info = arrow_inspect_bytes(resolved, raw.view_of(), fmt, budget)?
             let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
-            let sl = arrow_sample_rows_bytes(resolved, raw.view_of(), fmt, [], 0u64, budget.max_rows_cli, budget, key)?
-            let stats = arrow_all_column_stats_bytes(resolved, raw.view_of(), fmt, budget)?
-            let rc = sl.rows.len()
-            let total_note = match info.row_count {
-                .Some(n) => "Showing first ${rc} of ${n} Arrow rows (${info.batch_count} batches)",
-                .None => "Showing ${rc} Arrow rows",
-            }
-            GuiState {
-                path: resolved,
-                scope: scope.clone(),
-                budget,
-                mode: .Grid,
-                data: .Table { format: fmt, info: info.clone(), rows: sl.rows, stats },
-                base_info: info.clone(),
-                vlist: make_vlist(rc, GUI_DEFAULT_VIEW_H),
-                row_count: rc,
-                col_offset: 0u64,
-                cols_per_page: GUI_COLS_PER_PAGE,
-                selected_row: 0u64,
-                filter_text: "",
-                active_filter: .None,
-                filtered_rows: .None,
-                csv_stats: [],
-                table_index: 0u64,
-                status_note: total_note,
-            }
+            gui_start(resolved, .Arrow { bytes: raw, key }, move info, scope, budget)?
         }
     }
 }

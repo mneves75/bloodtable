@@ -1,58 +1,195 @@
 namespace bloodtable
 
 test "gui headless scene renders vlist pages columns filters and parquet notice" {
-    let body = "id,c1,c2,c3,c4,c5,c6,c7\n1,a,b,c,d,e,f,g\n2,x,y,z,w,v,u,t\n3,a,k,l,m,n,o,p\n"
-    let k = std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
-    let ds = CsvDataset.open_bytes("demo.csv", std.bytes.of_str(body).view_of(), .Csv, SafetyBudget.default(), k)?
-    let s = gui_build_state_from_csv("demo.csv", move ds, RootScope.any(), SafetyBudget.default())
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let body = "id,c1,c2,c3,c4,c5,c6,c7\n1,a,b,c,d,e,f,g\n2,x,y,z,w,v,u,t\n3,a,k,l,m,n,o,p\n"
+        let k = std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+        let ds = CsvDataset.open_bytes("demo.csv", std.bytes.of_str(body).view_of(), .Csv, SafetyBudget.default(), k)?
+        let s = gui_build_state_from_csv("demo.csv", move ds, RootScope.any(), SafetyBudget.default())?
 
-    let w = ui.Scene.open<GuiMsg>(64, 1280.0, 800.0)
-    let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, gui_draw)
+        let w = ui.Scene.open<GuiMsg>(64, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, gui_draw)
 
-    // Horizontal column paging
-    assert s.col_offset == 0u64
-    let cmds = ui.Cmds.new<GuiMsg>()
-    gui_update_pure(mut s, .ColPageNext, mut cmds)
-    assert s.col_offset == 6u64
-    gui_update_pure(mut s, .ColPagePrev, mut cmds)
-    assert s.col_offset == 0u64
+        // Horizontal column paging
+        assert s.col_offset == 0u64
+        let cmds = ui.Cmds.new<GuiMsg>()
+        gui_update_live(mut s, .ColPageNext, mut cmds)
+        assert s.col_offset == 6u64
+        gui_update_live(mut s, .ColPagePrev, mut cmds)
+        assert s.col_offset == 0u64
 
-    // Keyboard row movement & filter apply/clear
-    gui_update_pure(mut s, .RowDelta { delta: 1i64 }, mut cmds)
-    assert s.selected_row == 1u64
-    gui_update_pure(mut s, .JumpBottom, mut cmds)
-    assert s.selected_row == 2u64
-    gui_update_pure(mut s, .JumpTop, mut cmds)
-    assert s.selected_row == 0u64
+        // Keyboard row movement & filter apply/clear
+        gui_update_live(mut s, .RowDelta { delta: 1i64 }, mut cmds)
+        assert s.selected_row == 1u64
+        gui_update_live(mut s, .JumpBottom, mut cmds)
+        assert s.selected_row == 2u64
+        gui_update_live(mut s, .JumpTop, mut cmds)
+        assert s.selected_row == 0u64
 
-    gui_update_pure(mut s, .FilterChanged { text: "c1 == a" }, mut cmds)
-    gui_update_pure(mut s, .ApplyFilter, mut cmds)
-    assert s.row_count == 2u64
-    gui_update_pure(mut s, .ClearFilter, mut cmds)
-    assert s.row_count == 3u64
+        gui_update_live(mut s, .FilterChanged { text: "c1 == a" }, mut cmds)
+        gui_update_live(mut s, .ApplyFilter, mut cmds)
+        assert s.row_count == 2u64
+        gui_update_live(mut s, .ClearFilter, mut cmds)
+        assert s.row_count == 3u64
 
-    // Mode switch computes CSV stats
-    gui_update_pure(mut s, .SetMode { mode: .SchemaStats }, mut cmds)
-    assert s.mode is .SchemaStats
-    assert s.csv_stats.len() == 8u64
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, gui_draw)
+        // Mode switch computes CSV stats
+        gui_update_live(mut s, .SetMode { mode: .SchemaStats }, mut cmds)
+        assert s.mode is .SchemaStats
+        let .Some(stats) = s.stats else { assert false; return }
+        assert stats.len() == 6u64
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, gui_draw)
 
-    // Parquet v1.1 notice view renders cleanly
-    let pq_info = DatasetInfo {
-        path: "flat.parquet",
-        format: .Parquet,
-        byte_len: 100u64,
-        table_name: "parquet",
-        tables: [TableSummary { name: "parquet", kind: "parquet_flat", row_count: .Some(1000u64) }],
-        row_count: .Some(1000u64),
-        batch_count: 0u64,
-        row_group_count: 4u64,
-        columns: [ColumnInfo { name: "id", type_label: "INT64", nullable: true }],
-        note: PARQUET_V1_LIMIT_NOTE,
+        // Parquet v1.1 notice view renders cleanly
+        let pq_info = DatasetInfo {
+            path: "flat.parquet",
+            format: .Parquet,
+            byte_len: 100u64,
+            table_name: "parquet",
+            tables: [TableSummary { name: "parquet", kind: "parquet_flat", row_count: .Some(1000u64) }],
+            row_count: .Some(1000u64),
+            batch_count: 0u64,
+            row_group_count: 4u64,
+            columns: [ColumnInfo { name: "id", type_label: "INT64", nullable: true }],
+            note: PARQUET_V1_LIMIT_NOTE,
+        }
+        let pq_state = GuiState {
+            path: "flat.parquet", scope: RootScope.any(), budget: SafetyBudget.default(),
+            base_info: pq_info, mode: .SchemaStats, data: .Parquet { bytes: std.bytes.Bytes.new() },
+            vlist: make_vlist(0u64, GUI_DEFAULT_VIEW_H),
+        }
+        let _ = w.step_with(pq_state, mut sh, ui.OutlineText {}, gui_draw)
+        assert pq_state.mode is .SchemaStats
+        gui_update_live(mut pq_state, .ApplyFilter, mut cmds)
+        assert pq_state.status_note.contains("integer column")
+        gui_update_live(mut pq_state, .SumChanged { text: "id" }, mut cmds)
+        gui_update_live(mut pq_state, .ApplyFilter, mut cmds)
+        assert pq_state.status_note.contains("Error")
     }
-    let pq_stats: Vec<ColumnStats> = [ColumnStats { name: "id", inferred_type: "INT64", count: 1000u64, nulls: 0u64, min_value: "0", max_value: "999", sum_value: .Some("499500") }]
-    let pq_state = gui_build_state_from_parquet("flat.parquet", pq_info, move pq_stats, RootScope.any(), SafetyBudget.default())
-    let _ = w.step_with(pq_state, mut sh, ui.OutlineText {}, gui_draw)
-    assert pq_state.mode is .SchemaStats
+}
+
+test "gui Arrow End and filters reach the last row across pages" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("bt_gui_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("rows.feather")?
+        let ids: Vec<i64> = []
+        for i in 1u64..1002u64 { ids.push(i.to_i64()) }
+        let schema = arrow.Schema.new([arrow.Field.new("id", .Int64, false)])
+        let batch = arrow.RecordBatch.new(schema.clone(), [arrow.Array.from_i64s(ids.view_of())])?
+        let raw = arrow.write_file(schema, [batch])?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move raw))?
+        let s = gui_load_initial(path, .None, RootScope.any(), SafetyBudget.default())?
+        let cmds = ui.Cmds.new<GuiMsg>()
+        gui_update_live(mut s, .JumpBottom, mut cmds)
+        assert s.selected_row == 1000u64
+        assert gui_cell_row_at(s, s.selected_row)[0] == "1001"
+        let w = ui.Scene.open<GuiMsg>(64, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, gui_draw)
+        assert s.first_row + s.vlist.shown().end == 1001u64
+        gui_update_live(mut s, .FilterChanged { text: "id == 1001" }, mut cmds)
+        gui_update_live(mut s, .ApplyFilter, mut cmds)
+        assert s.row_count == 1u64
+        assert gui_cell_row_at(s, 0u64)[0] == "1001"
+        gui_update_live(mut s, .FilterChanged { text: "missing == 1" }, mut cmds)
+        gui_update_live(mut s, .ApplyFilter, mut cmds)
+        assert s.active_filter == .Some("id == 1001")
+        assert s.status_note.contains("unknown column")
+        assert gui_cell_row_at(s, 0u64)[0] == "1001"
+        gui_update_live(mut s, .FilterChanged { text: "id > 1001" }, mut cmds)
+        gui_update_live(mut s, .ApplyFilter, mut cmds)
+        assert s.row_count == 0u64
+        gui_update_live(mut s, .ClearFilter, mut cmds)
+        gui_update_live(mut s, .JumpBottom, mut cmds)
+        assert s.selected_row == 1000u64
+        assert s.vlist.len() < s.row_count
+        gui_update_live(mut s, .FilterChanged { text: "id > 0" }, mut cmds)
+        gui_update_live(mut s, .ApplyFilter, mut cmds)
+        assert s.row_count == 1001u64
+        gui_update_live(mut s, .WheelScroll { dy: 4200.0 }, mut cmds)
+        assert gui_cell_row_at(s, 150u64)[0] == "151"
+        gui_update_live(mut s, .JumpBottom, mut cmds)
+        assert s.selected_row == 1000u64
+        assert gui_cell_row_at(s, 1000u64)[0] == "1001"
+        assert s.stats is .None
+        gui_update_live(mut s, .SetMode { mode: .SchemaStats }, mut cmds)
+        let .Some(stats) = s.stats else { assert false; return }
+        assert stats[0].sum_value == .Some("501501")
+    }
+}
+
+test "gui SQLite filters full values across pages and switches tables atomically" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("bt_gui_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("rows.sqlite")?
+        let text = "ação-última"
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")?
+            let _ = db.exec("CREATE TABLE empty_table (id INTEGER)")?
+            let values = std.bytes.Bytes.new()
+            for i in 1u64..1001u64 { values.push_str("(${i},'other'),") }
+            values.push_str("(1001,'${text}')")
+            let _ = db.exec("INSERT INTO items VALUES ${values.into_str_lossy()}")?
+        }
+        let budget = SafetyBudget { max_cell_bytes: 6u64, ..SafetyBudget.default() }
+        let s = gui_load_initial(path, .Some("items"), RootScope.any(), budget)?
+        let cmds = ui.Cmds.new<GuiMsg>()
+        assert s.stats is .None
+        gui_update_live(mut s, .JumpBottom, mut cmds)
+        assert s.selected_row == 1000u64
+        assert gui_cell_row_at(s, 1000u64)[0] == "1001"
+        gui_update_live(mut s, .FilterChanged { text: "label == '${text}'" }, mut cmds)
+        gui_update_live(mut s, .ApplyFilter, mut cmds)
+        assert s.row_count == 1u64
+        assert gui_cell_row_at(s, 0u64)[0] == "1001"
+        gui_update_live(mut s, .SwitchNextTable, mut cmds)
+        assert s.base_info.table_name == "empty_table"
+        assert s.active_filter is .None
+        assert s.row_count == 0u64
+        std.sys.Fs.write(path, b"corrupt")?
+        gui_update_live(mut s, .SwitchNextTable, mut cmds)
+        assert s.base_info.table_name == "empty_table"
+        assert s.status_note.contains("Error")
+    }
+}
+
+test "gui narrow and wide scenes preserve controls and duplicate columns across filter changes" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let body = std.bytes.Bytes.new()
+        body.push_str("name")
+        for i in 1u64..64u64 { body.push_str(",c${i}") }
+        body.push_str(",name\nfirst")
+        for i in 1u64..64u64 { body.push_str(",${i}") }
+        body.push_str(",última\n")
+        let stem = std.text.repeat("long-name-", 18u64)
+        let path = "${stem}.csv"
+        let ds = CsvDataset.open_bytes(path, body.view_of(), .Csv, SafetyBudget.default(), std.crypto.SipKey.random()?)?
+        let s = gui_build_state_from_csv(path, move ds, RootScope.any(), SafetyBudget.default())?
+        let cmds = ui.Cmds.new<GuiMsg>()
+        let sh = ui.FakeShell {}
+        for wide in [true, false] {
+            let width: f32 = if wide { 1280.0 } else { 600.0 }
+            gui_resize(mut s, width, 460.0)?
+            let w = ui.Scene.open<GuiMsg>(64, width, 460.0)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, gui_draw)
+            let id = ui.key("root").child("topbar").child("col_next")
+            let .Some(before) = w.rect_of(id) else { assert false; return }
+            assert before.x >= 0.0 && before.w > 0.0 && before.x + before.w <= width
+            gui_update_live(mut s, .FilterChanged { text: "c1 == 2" }, mut cmds)
+            gui_update_live(mut s, .ApplyFilter, mut cmds)
+            assert s.row_count == 0u64
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, gui_draw)
+            let .Some(after) = w.rect_of(id) else { assert false; return }
+            assert before.x == after.x && before.w == after.w
+            gui_update_live(mut s, .ClearFilter, mut cmds)
+            assert s.row_count == 1u64
+        }
+        for _ in 0..21u64 { gui_update_live(mut s, .ColPageNext, mut cmds) }
+        assert s.col_offset == 63u64
+        assert gui_cell_row_at(s, 0u64)[1] == "última"
+    }
 }

@@ -12,9 +12,13 @@ struct BenchState {
     first_scene_ns: u64
     draw_count: u64
     draw_ns: Vec<u64>
-    tick_ns: Vec<u64>
+    tick_count: u64
+    tick_total_ns: u64
     last_tick_ns: u64
     scale_seen: f32
+    idle_ticks: u64 = 0u64
+    pending_scroll: bool = false
+    progress_ns: u64
 }
 
 priv fn fmt_ns_ms(ns: u64) -> str {
@@ -23,8 +27,8 @@ priv fn fmt_ns_ms(ns: u64) -> str {
     if frac < 10u64 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
 }
 
-/// Renders the exact same batched window path as `gui_draw` (`gui_window_rows` + `v.list`).
-priv fn bench_draw(s: BenchState, mut v: ui.View<BenchMsg>) {
+/// Count only scenes that actually submit visible data rows.
+priv fn bench_draw(s: BenchState, mut v: ui.View<BenchMsg>) -> bool {
     let g = s.gui
     let t = ui.Theme.dark()
     let bg_root = v.style(ui.Style { bg: .Some(t.bg) })
@@ -35,12 +39,13 @@ priv fn bench_draw(s: BenchState, mut v: ui.View<BenchMsg>) {
     let muted_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font { face: 4u8, size_pt: 11.0, explicit_face: true } })
     let at = g.vlist.shown()
     let cols = gui_visible_col_end(g)
-    let win_rows = gui_window_rows(g, at.first, at.end - at.first)
+    let first = g.first_row + at.first
+    let end = g.first_row + at.end
 
     v.col("root", ui.Box { h: .Fill, style: bg_root }) { mut v =>
         v.row("bar", ui.Box { h: .Fixed(38.0), align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
             v.text("title", "BloodTable bench-ui (non-vsynced scroll ticks) — ${g.row_count} rows", cell_st)
-            v.text("stat", "draws=${s.draw_count}/${s.target_frames} vis=${at.first}..${at.end} scale=${s.scale_seen}", muted_st)
+            v.text("stat", "draws=${s.draw_count}/${s.target_frames} vis=${first}..${end} scale=${s.scale_seen}", muted_st)
         }
         v.row("thead", ui.Box { h: .Fixed(GUI_ROW_H), align: .Center, gap: 8.0, style: hdr_st }) { mut v =>
             v.text_box("rg", "#", .Fixed(68.0), .Hug, muted_st)
@@ -49,10 +54,10 @@ priv fn bench_draw(s: BenchState, mut v: ui.View<BenchMsg>) {
             }
         }
         v.list("grid", ui.Box { h: .Fill }, at) { mut v =>
-            for off in 0..win_rows.len() {
-                let row_idx = at.first + off
+            for off in at.first..at.end {
+                let row_idx = g.first_row + off
                 let st = if row_idx % 2u64 == 0u64 { row_even } else { row_odd }
-                let cells = win_rows[off]
+                let cells = g.rows[off]
                 v.row_ix(row_idx, ui.Box { h: .Fixed(GUI_ROW_H), align: .Center, gap: 8.0, style: st }) { mut v =>
                     v.text_box("rn", "${row_idx}", .Fixed(68.0), .Hug, muted_st)
                     for ci in g.col_offset..cols {
@@ -63,6 +68,7 @@ priv fn bench_draw(s: BenchState, mut v: ui.View<BenchMsg>) {
             }
         }
     }
+    at.first < at.end && at.end <= g.rows.len()
 }
 
 priv fn bench_on(mut s: BenchState, move msg: BenchMsg, mut cmds: ui.Cmds<BenchMsg>) {
@@ -70,13 +76,15 @@ priv fn bench_on(mut s: BenchState, move msg: BenchMsg, mut cmds: ui.Cmds<BenchM
         .ScrollTick => {
             let now = std.perf.now_ns()
             if s.last_tick_ns > 0u64 {
-                s.tick_ns.push(now - s.last_tick_ns)
+                s.tick_total_ns += now - s.last_tick_ns
+                s.tick_count += 1u64
             }
             s.last_tick_ns = now
-            let _ = s.gui.vlist.scroll_by(420.0)
-            if s.draw_count >= s.target_frames {
+            s.idle_ticks += 1u64
+            if s.draw_count >= s.target_frames || s.idle_ticks >= 500u64 || now - s.progress_ns > 5_000_000_000u64 {
                 cmds.quit()
             } else {
+                s.pending_scroll = true
                 cmds.after(std.time.millis(1), .ScrollTick)
             }
         }
@@ -109,12 +117,18 @@ pub fn run_gui_bench(
     let key = std.crypto.SipKey.random() catch {
         e => { std.sys.Stdio.eprintln("bench key error: ${e}"); return 1u8 }
     }
-    let ds = CsvDataset.from_owned(resolved.clone(), move data, .Csv, budget, key, 0u64, 0i64) catch {
+    let ds = CsvDataset.from_owned(resolved, move data, .Csv, budget, key, 0u64, 0i64) catch {
         BloodTableError { kind, message } => { std.sys.Stdio.eprintln("bench csv error: ${message}"); return 1u8 }
     }
     let t_idx = std.perf.now_ns()
     let rc = ds.row_count
-    let gui = gui_build_state_from_csv(resolved, move ds, scope, budget)
+    if rc == 0u64 || target_frames == 0u64 {
+        std.sys.Stdio.eprintln("bench-ui requires data rows and a positive draw count")
+        return 1u8
+    }
+    let gui = gui_build_state_from_csv(resolved, move ds, scope, budget) catch {
+        BloodTableError { message, .. } => { std.sys.Stdio.eprintln("bench page error: ${message}"); return 1u8 }
+    }
     let state = BenchState {
         gui,
         target_frames,
@@ -122,7 +136,9 @@ pub fn run_gui_bench(
         first_scene_ns: 0u64,
         draw_count: 0u64,
         draw_ns: [],
-        tick_ns: [],
+        tick_count: 0u64,
+        tick_total_ns: 0u64,
+        progress_ns: std.perf.now_ns(),
         last_tick_ns: 0u64,
         scale_seen: 0.0,
     }
@@ -145,6 +161,12 @@ pub fn run_gui_bench(
         }
         if r.window(ui.app.MAIN) is .Some(info) {
             state.scale_seen = info.scale
+            if info.h > 66.0 && state.gui.view_h != info.h - 66.0 {
+                let offset = state.gui.vlist.offset()
+                state.gui.view_h = info.h - 66.0
+                state.gui.vlist = make_vlist(state.gui.rows.len(), state.gui.view_h)
+                let _ = state.gui.vlist.scroll_to(offset)
+            }
         }
         if !kicked {
             kicked = true
@@ -167,13 +189,14 @@ pub fn run_gui_bench(
                     let did_draw = false
                     let leased = r.take_slot(slot)
                     if move leased is .Some(lw) {
-                        did_draw = true
                         defer r.restore_slot(slot, move lw)
-                        bench_draw(state, mut lw.session.scene.draft)
+                        did_draw = bench_draw(state, mut lw.session.scene.draft)
                     }
                     pump = r.after_draw()
                     let td1 = std.perf.now_ns()
-                    if did_draw {
+                    if did_draw && state.draw_count < target_frames {
+                        state.idle_ticks = 0u64
+                        state.progress_ns = td1
                         if state.first_scene_ns == 0u64 {
                             state.first_scene_ns = td1
                         }
@@ -185,6 +208,15 @@ pub fn run_gui_bench(
                     let sink = r.begin_on_any(slot)
                     bench_on(mut state, move msg, mut sink)
                     pump = r.end_on_any(slot, move sink)
+                    if state.pending_scroll {
+                        state.pending_scroll = false
+                        gui_scroll(mut state.gui, 420.0) catch {
+                            BloodTableError { message, .. } => {
+                                std.sys.Stdio.eprintln("bench page error: ${message}")
+                                return 1u8
+                            }
+                        }
+                    }
                 }
                 .ShellChange { .. } => pump = .Done
             }
@@ -208,11 +240,9 @@ pub fn run_gui_bench(
     let dp95 = if dcount > 0u64 { dsamples[(dcount * 95u64) / 100u64] } else { 0u64 }
     let davg = if dcount > 0u64 { dtotal / dcount } else { 0u64 }
 
-    let tsamples = state.tick_ns
-    let ttotal = 0u64
-    for x in tsamples { ttotal += x }
+    let ttotal = state.tick_total_ns
     let ticks_per_s = if ttotal > 0u64 {
-        (tsamples.len().to_f64() * 1_000_000_000.0) / ttotal.to_f64()
+        (state.tick_count.to_f64() * 1_000_000_000.0) / ttotal.to_f64()
     } else {
         0.0
     }
@@ -223,7 +253,7 @@ pub fn run_gui_bench(
     }
 
     let out = """
-bench_ui: rows=${rc} draws=${dcount} ticks=${tsamples.len()} scale=${state.scale_seen}
+bench_ui: rows=${rc} draws=${dcount} ticks=${state.tick_count} scale=${state.scale_seen}
 timing_ms: read=${fmt_ns_ms(t_read - t_start)} index=${fmt_ns_ms(t_idx - t_read)} cold_start_to_first_scene_ms=${cold_ms}
 scene_build_and_after_draw_ms: min=${fmt_ns_ms(dmin)} med=${fmt_ns_ms(dmed)} p95=${fmt_ns_ms(dp95)} avg=${fmt_ns_ms(davg)}
 scroll_tick_rate_non_vsynced: ${ticks_per_s} ticks/s (UI update loop; not display-refresh FPS)
