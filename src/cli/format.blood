@@ -1,0 +1,324 @@
+namespace bloodtable
+
+/// Appends a strict RFC 8259 JSON-escaped string (with surrounding double quotes).
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c == 8u8 {
+            out.push_str("\\b")
+        } else if c == 12u8 {
+            out.push_str("\\f")
+        } else if c < 32u8 {
+            let hex = "0123456789abcdef"
+            out.push_str("\\u00")
+            out.push_byte(hex.byte((c / 16u8).to_u64()))
+            out.push_byte(hex.byte((c % 16u8).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_opt_u64_json(mut out: std.bytes.Bytes, v: Option<u64>) {
+    match v {
+        .Some(n) => out.push_str("${n}"),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_opt_str_json(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => push_json_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_tsv_cell(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\t' || c == '\n' || c == '\r' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+pub fn format_info_json(info: DatasetInfo) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"path\":")
+    push_json_str(mut b, info.path)
+    b.push_str(",\"format\":")
+    push_json_str(mut b, DatasetFormat.label(info.format))
+    b.push_str(",\"byte_len\":${info.byte_len},\"table\":")
+    push_json_str(mut b, info.table_name)
+    b.push_str(",\"row_count\":")
+    push_opt_u64_json(mut b, info.row_count)
+    b.push_str(",\"batch_count\":${info.batch_count},\"row_group_count\":${info.row_group_count},\"tables\":[")
+    for i in 0..info.tables.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let t = info.tables[i]
+        b.push_str("{\"name\":")
+        push_json_str(mut b, t.name)
+        b.push_str(",\"kind\":")
+        push_json_str(mut b, t.kind)
+        b.push_str(",\"row_count\":")
+        push_opt_u64_json(mut b, t.row_count)
+        b.push_byte('}')
+    }
+    b.push_str("],\"columns\":[")
+    for i in 0..info.columns.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let c = info.columns[i]
+        b.push_str("{\"name\":")
+        push_json_str(mut b, c.name)
+        b.push_str(",\"type\":")
+        push_json_str(mut b, c.type_label)
+        b.push_str(",\"nullable\":")
+        b.push_str(if c.nullable { "true" } else { "false" })
+        b.push_byte('}')
+    }
+    b.push_str("],\"note\":")
+    push_json_str(mut b, info.note)
+    b.push_byte('}')
+    b.into_str_lossy()
+}
+
+pub fn format_info(info: DatasetInfo, fmt: OutputFormat) -> str {
+    if fmt is .Json {
+        return format_info_json(info)
+    }
+    let b = std.bytes.Bytes.new()
+    let rows_s = match info.row_count { .Some(n) => "${n}", .None => "unknown" }
+    if fmt is .Tsv {
+        b.push_str("format\t${DatasetFormat.label(info.format)}\n")
+        b.push_str("bytes\t${info.byte_len}\n")
+        b.push_str("table\t${info.table_name}\n")
+        b.push_str("rows\t${rows_s}\n")
+        b.push_str("cols\t${info.columns.len()}\n")
+        for c in info.columns {
+            b.push_str("col\t")
+            push_tsv_cell(mut b, c.name)
+            b.push_byte('\t')
+            push_tsv_cell(mut b, c.type_label)
+            b.push_str(if c.nullable { "\tnullable\n" } else { "\trequired\n" })
+        }
+        return b.into_str_lossy()
+    }
+    b.push_str("format:     ${DatasetFormat.label(info.format)}\n")
+    b.push_str("path:       ${info.path}\n")
+    b.push_str("bytes:      ${info.byte_len}\n")
+    b.push_str("table:      ${info.table_name}\n")
+    b.push_str("rows:       ${rows_s}\n")
+    if info.batch_count > 0u64 { b.push_str("batches:    ${info.batch_count}\n") }
+    if info.row_group_count > 0u64 { b.push_str("row_groups: ${info.row_group_count}\n") }
+    if info.tables.len() > 1u64 {
+        b.push_str("targets:\n")
+        for t in info.tables {
+            b.push_str("  - ${t.name} (${t.kind})\n")
+        }
+    }
+    b.push_str("columns (${info.columns.len()}):\n")
+    for c in info.columns {
+        let nl = if c.nullable { "nullable" } else { "required" }
+        b.push_str("  - ${c.name}: ${c.type_label} (${nl})\n")
+    }
+    if !info.note.is_empty() {
+        b.push_str("note:       ${info.note}\n")
+    }
+    b.into_str_lossy()
+}
+
+pub fn format_row_slice_json(fmt_lbl: str, sl: RowSlice) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"format\":")
+    push_json_str(mut b, fmt_lbl)
+    b.push_str(",\"table\":")
+    push_json_str(mut b, sl.table_name)
+    b.push_str(",\"offset\":${sl.offset},\"limit\":${sl.limit},\"total_rows\":")
+    push_opt_u64_json(mut b, sl.total_rows)
+    b.push_str(",\"truncated\":")
+    b.push_str(if sl.truncated { "true" } else { "false" })
+    b.push_str(",\"columns\":[")
+    for i in 0..sl.columns.len() {
+        if i > 0u64 { b.push_byte(',') }
+        push_json_str(mut b, sl.columns[i])
+    }
+    b.push_str("],\"rows\":[")
+    for ri in 0..sl.rows.len() {
+        if ri > 0u64 { b.push_byte(',') }
+        b.push_byte('[')
+        let r = sl.rows[ri]
+        for ci in 0..r.len() {
+            if ci > 0u64 { b.push_byte(',') }
+            push_json_str(mut b, r[ci])
+        }
+        b.push_byte(']')
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+pub fn format_row_slice(fmt_lbl: str, sl: RowSlice, fmt: OutputFormat) -> str {
+    if fmt is .Json {
+        return format_row_slice_json(fmt_lbl, sl)
+    }
+    let b = std.bytes.Bytes.new()
+    if fmt is .Tsv {
+        for ci in 0..sl.columns.len() {
+            if ci > 0u64 { b.push_byte('\t') }
+            push_tsv_cell(mut b, sl.columns[ci])
+        }
+        b.push_byte('\n')
+        for r in sl.rows {
+            for ci in 0..r.len() {
+                if ci > 0u64 { b.push_byte('\t') }
+                push_tsv_cell(mut b, r[ci])
+            }
+            b.push_byte('\n')
+        }
+        return b.into_str_lossy()
+    }
+    let ncols = sl.columns.len()
+    let widths: Vec<u64> = []
+    for c in sl.columns {
+        widths.push(std.num.min(std.num.max(c.len(), 3u64), 32u64))
+    }
+    for r in sl.rows {
+        for ci in 0..ncols {
+            if ci < r.len() {
+                let w = std.num.min(r[ci].len(), 32u64)
+                if w > widths[ci] { widths[ci] = w }
+            }
+        }
+    }
+    for ci in 0..ncols {
+        if ci > 0u64 { b.push_str(" | ") }
+        let s = truncate_utf8(sl.columns[ci], widths[ci])
+        b.push_str(s)
+        for _ in s.len()..widths[ci] { b.push_byte(' ') }
+    }
+    b.push_byte('\n')
+    for ci in 0..ncols {
+        if ci > 0u64 { b.push_str("-+-") }
+        for _ in 0..widths[ci] { b.push_byte('-') }
+    }
+    b.push_byte('\n')
+    for r in sl.rows {
+        for ci in 0..ncols {
+            if ci > 0u64 { b.push_str(" | ") }
+            let raw = if ci < r.len() { r[ci] } else { "" }
+            let clean = raw.replace("\n", "\\n").replace("\r", "")
+            let s = truncate_utf8(clean, widths[ci])
+            b.push_str(s)
+            for _ in s.len()..widths[ci] { b.push_byte(' ') }
+        }
+        b.push_byte('\n')
+    }
+    if sl.truncated {
+        b.push_str("... (truncated; pass --offset/--limit to page)\n")
+    }
+    b.into_str_lossy()
+}
+
+pub fn format_stats_json(fmt_lbl: str, stats: [ColumnStats]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"format\":")
+    push_json_str(mut b, fmt_lbl)
+    b.push_str(",\"stats\":[")
+    for i in 0..stats.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let s = stats[i]
+        b.push_str("{\"column\":")
+        push_json_str(mut b, s.name)
+        b.push_str(",\"type\":")
+        push_json_str(mut b, s.inferred_type)
+        b.push_str(",\"count\":${s.count},\"nulls\":${s.nulls},\"min\":")
+        push_json_str(mut b, s.min_value)
+        b.push_str(",\"max\":")
+        push_json_str(mut b, s.max_value)
+        b.push_str(",\"sum\":")
+        push_opt_str_json(mut b, s.sum_value)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+pub fn format_stats(fmt_lbl: str, stats: [ColumnStats], fmt: OutputFormat) -> str {
+    if fmt is .Json {
+        return format_stats_json(fmt_lbl, stats)
+    }
+    let b = std.bytes.Bytes.new()
+    if fmt is .Tsv {
+        b.push_str("column\ttype\tcount\tnulls\tmin\tmax\tsum\n")
+        for s in stats {
+            push_tsv_cell(mut b, s.name)
+            b.push_byte('\t')
+            push_tsv_cell(mut b, s.inferred_type)
+            b.push_str("\t${s.count}\t${s.nulls}\t")
+            push_tsv_cell(mut b, s.min_value)
+            b.push_byte('\t')
+            push_tsv_cell(mut b, s.max_value)
+            b.push_byte('\t')
+            if s.sum_value is .Some(sv) { push_tsv_cell(mut b, sv) }
+            b.push_byte('\n')
+        }
+        return b.into_str_lossy()
+    }
+    b.push_str("column | type | count | nulls | min | max | sum\n")
+    b.push_str("-------+------+-------+-------+-----+-----+----\n")
+    for s in stats {
+        let sm = match s.sum_value { .Some(v) => v.clone(), .None => "-" }
+        b.push_str("${s.name} | ${s.inferred_type} | ${s.count} | ${s.nulls} | ${s.min_value} | ${s.max_value} | ${sm}\n")
+    }
+    b.into_str_lossy()
+}
+
+pub fn format_query_json(q: QueryResult) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"format\":")
+    push_json_str(mut b, DatasetFormat.label(q.format))
+    b.push_str(",\"table\":")
+    push_json_str(mut b, q.table_name)
+    b.push_str(",\"matched_count\":${q.matched_count},\"sum_column\":")
+    push_opt_str_json(mut b, q.sum_column)
+    b.push_str(",\"sum_value\":")
+    push_opt_str_json(mut b, q.sum_value)
+    b.push_str(",\"note\":")
+    push_json_str(mut b, q.note)
+    b.push_str(",\"slice\":")
+    b.push_str(format_row_slice_json(DatasetFormat.label(q.format), q.slice))
+    b.push_byte('}')
+    b.into_str_lossy()
+}
+
+pub fn format_query(q: QueryResult, fmt: OutputFormat) -> str {
+    if fmt is .Json {
+        return format_query_json(q)
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(format_row_slice(DatasetFormat.label(q.format), q.slice, fmt))
+    if fmt is .Table {
+        b.push_str("matched: ${q.matched_count}\n")
+        if q.sum_column is .Some(sc) && q.sum_value is .Some(sv) {
+            b.push_str("sum(${sc}): ${sv}\n")
+        }
+        if !q.note.is_empty() {
+            b.push_str("note: ${q.note}\n")
+        }
+    }
+    b.into_str_lossy()
+}

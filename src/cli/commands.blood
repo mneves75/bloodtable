@@ -1,0 +1,102 @@
+namespace bloodtable
+
+pub const VERSION_STR: str = "0.1.0"
+
+pub const HELP_TEXT: str = """
+bloodtable 0.1.0 — Local zero-TLS data engine, CLI, MCP server, and GPU VList viewer
+
+Usage:
+  bloodtable info    <file> [--table T] [--root DIR]... [--max-file-mb N] [--format table|tsv|json]
+  bloodtable head    <file> [--table T] [--offset N] [--limit M] [--columns a,b] [--format table|tsv|json]
+  bloodtable stats   <file> [--table T] [--column C] [--format table|tsv|json]
+  bloodtable query   <file> [--table T] [--where "col op val"] [--sum COL] [--sql "SELECT ..."]
+                            [--columns a,b] [--offset N] [--limit M] [--format table|tsv|json]
+  bloodtable open    <file> [--table T] [--root DIR]... [--max-file-mb N]
+  bloodtable mcp            [--root DIR]... [--allow-any-path] [--max-file-mb N]
+  bloodtable bench-ui <csv> [--frames N] [--max-file-mb N]
+  bloodtable --help | --version
+
+Format x Operation Matrix (v1):
+  csv / tsv          info, head, stats (full-col exact), query --where/--sum, open
+  sqlite (+WAL)      info, head, stats, query --where/--sum, query --sql (ro, capped), open
+  arrow / feather v2 info, head (batch slice), stats, query --where/--sum, open
+  parquet (flat)     info, stats, query --where + --sum (filter_sum); row browsing is v1.1
+  parquet (nested)   fails closed (UnsupportedSchema; planned for v1.1)
+
+Safety limits (v1 in-memory bounded):
+  max_file_bytes: 256 MiB default (ceiling 512 MiB via --max-file-mb)
+  max_rows_cli: 1000 | max_rows_mcp: 200 | max_sql_time_ms: 5000 | max_mcp_response: 512 KiB
+  MCP defaults to --root <cwd> (repeatable). Use --allow-any-path only in trusted sessions.
+  Zero network, zero TLS, zero Keychain/ui.desktop.
+
+Exit codes:
+  0  success
+  1  dataset, I/O, query, budget, or security error
+  2  usage / argument error or window open failure
+"""
+
+priv fn println_stdout(s: str) needs { std.sys.Stdio } {
+    let msg = if s.ends_with("\n") { s.clone() } else { "${s}\n" }
+    let _ = try { std.sys.Stdio.write_out(msg)? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn run_cli_command(move cmd: CliCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, ui.WindowHost } {
+    match move cmd {
+        .Help => {
+            println_stdout(HELP_TEXT)
+            0u8
+        }
+        .Version => {
+            println_stdout("bloodtable ${VERSION_STR}")
+            0u8
+        }
+        .Info { path, table, format, scope, budget } => {
+            let info = engine_inspect(path, table, scope, budget) catch {
+                BloodTableError { kind, message } => {
+                    std.sys.Stdio.eprintln("error [${ErrorKind.label(kind)}]: ${message}")
+                    return 1u8
+                }
+            }
+            println_stdout(format_info(info, format))
+            0u8
+        }
+        .Head { path, table, offset, limit, columns, format, scope, budget } => {
+            let cache = CsvCache.new()
+            let res = engine_sample_rows_cached(path, table, columns.view_of(), offset, limit, scope, budget, mut cache) catch {
+                BloodTableError { kind, message } => {
+                    std.sys.Stdio.eprintln("error [${ErrorKind.label(kind)}]: ${message}")
+                    return 1u8
+                }
+            }
+            let (dfmt, slice) = move res
+            println_stdout(format_row_slice(DatasetFormat.label(dfmt), slice, format))
+            0u8
+        }
+        .Stats { path, table, column, format, scope, budget } => {
+            let cache = CsvCache.new()
+            let res = engine_column_stats_cached(path, table, column, scope, budget, mut cache) catch {
+                BloodTableError { kind, message } => {
+                    std.sys.Stdio.eprintln("error [${ErrorKind.label(kind)}]: ${message}")
+                    return 1u8
+                }
+            }
+            let (dfmt, stats) = move res
+            println_stdout(format_stats(DatasetFormat.label(dfmt), stats.view_of(), format))
+            0u8
+        }
+        .Query { path, table, pred, sum_col, sql, columns, offset, limit, format, scope, budget } => {
+            let cache = CsvCache.new()
+            let qres = engine_query_cached(path, table, sql, pred, sum_col, columns.view_of(), offset, limit, scope, budget, mut cache) catch {
+                BloodTableError { kind, message } => {
+                    std.sys.Stdio.eprintln("error [${ErrorKind.label(kind)}]: ${message}")
+                    return 1u8
+                }
+            }
+            println_stdout(format_query(qres, format))
+            0u8
+        }
+        .Mcp { scope, budget } => run_mcp_server(scope, budget)
+        .Open { path, table, scope, budget } => run_gui_open(path, table, scope, budget)
+        .BenchUi { path, frames, budget } => run_gui_bench(path, frames, budget)
+    }
+}

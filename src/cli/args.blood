@@ -1,0 +1,189 @@
+namespace bloodtable
+
+/// CLI output format for inspection and query commands.
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Table
+    Tsv
+    Json
+}
+
+/// Parsed top-level CLI command.
+@derive(Eq, Show)
+pub enum CliCommand {
+    Help
+    Version
+    Info { path: str, table: Option<str>, format: OutputFormat, scope: RootScope, budget: SafetyBudget }
+    Head { path: str, table: Option<str>, offset: u64, limit: u64, columns: Vec<str>, format: OutputFormat, scope: RootScope, budget: SafetyBudget }
+    Stats { path: str, table: Option<str>, column: Option<str>, format: OutputFormat, scope: RootScope, budget: SafetyBudget }
+    Query { path: str, table: Option<str>, pred: Option<QueryPredicate>, sum_col: Option<str>, sql: Option<str>, columns: Vec<str>, offset: u64, limit: u64, format: OutputFormat, scope: RootScope, budget: SafetyBudget }
+    Open { path: str, table: Option<str>, scope: RootScope, budget: SafetyBudget }
+    Mcp { scope: RootScope, budget: SafetyBudget }
+    BenchUi { path: str, frames: u64, budget: SafetyBudget }
+}
+
+priv fn parse_output_format(s: str) -> OutputFormat fails { BloodTableError } {
+    if s == "table" { return .Table }
+    if s == "tsv" { return .Tsv }
+    if s == "json" { return .Json }
+    fail bt_err(.InvalidArgs, "invalid --format '${s}'; expected table, tsv, or json")
+}
+
+priv fn split_csv_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    for part in raw.split(",") {
+        let p = part.trim()
+        if !p.is_empty() {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn need_flag_val(args: [str], i: u64, flag: str) -> str fails { BloodTableError } {
+    if i + 1u64 >= args.len() {
+        fail bt_err(.InvalidArgs, "missing value for ${flag}")
+    }
+    args[i + 1u64].clone()
+}
+
+pub fn parse_cli_args(args: [str], cwd: str) -> CliCommand needs { std.sys.Fs } fails { BloodTableError } {
+    if args.len() == 0u64 {
+        return .Help
+    }
+    let cmd = args[0]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        return .Help
+    }
+    if cmd == "-V" || cmd == "--version" || cmd == "version" {
+        return .Version
+    }
+
+    let path: Option<str> = .None
+    let table: Option<str> = .None
+    let column: Option<str> = .None
+    let columns: Vec<str> = []
+    let pred: Option<QueryPredicate> = .None
+    let sum_col: Option<str> = .None
+    let sql: Option<str> = .None
+    let offset = 0u64
+    let limit = 50u64
+    let frames = 180u64
+    let format: OutputFormat = .Table
+    let roots: Vec<str> = []
+    let allow_any = false
+    let budget = SafetyBudget.default()
+
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "--table" {
+            table = .Some(need_flag_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--column" {
+            column = .Some(need_flag_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--columns" {
+            columns = split_csv_list(need_flag_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--where" {
+            pred = .Some(parse_predicate(need_flag_val(args, i, a)?)?)
+            i += 2u64
+        } else if a == "--sum" {
+            sum_col = .Some(need_flag_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--sql" {
+            sql = .Some(need_flag_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--offset" {
+            let v = need_flag_val(args, i, a)?
+            offset = std.num.parse_u64(v) catch { _ => fail bt_err(.InvalidArgs, "invalid --offset '${v}'") }
+            i += 2u64
+        } else if a == "--limit" {
+            let v = need_flag_val(args, i, a)?
+            limit = std.num.parse_u64(v) catch { _ => fail bt_err(.InvalidArgs, "invalid --limit '${v}'") }
+            if limit == 0u64 || limit > budget.max_rows_cli {
+                fail bt_err(.InvalidArgs, "--limit must be in 1..=${budget.max_rows_cli}")
+            }
+            i += 2u64
+        } else if a == "--frames" {
+            let v = need_flag_val(args, i, a)?
+            frames = std.num.parse_u64(v) catch { _ => fail bt_err(.InvalidArgs, "invalid --frames '${v}'") }
+            if frames == 0u64 || frames > 10000u64 {
+                fail bt_err(.InvalidArgs, "--frames must be in 1..=10000")
+            }
+            i += 2u64
+        } else if a == "--max-file-mb" {
+            let v = need_flag_val(args, i, a)?
+            let mb = std.num.parse_u64(v) catch { _ => fail bt_err(.InvalidArgs, "invalid --max-file-mb '${v}'") }
+            if mb == 0u64 || mb > 512u64 {
+                fail bt_err(.InvalidArgs, "--max-file-mb must be in 1..=512 (v1 in-memory ceiling)")
+            }
+            budget.max_file_bytes = mb * 1024u64 * 1024u64
+            i += 2u64
+        } else if a == "--format" {
+            format = parse_output_format(need_flag_val(args, i, a)?)?
+            i += 2u64
+        } else if a == "--root" {
+            roots.push(need_flag_val(args, i, a)?)
+            i += 2u64
+        } else if a == "--allow-any-path" {
+            allow_any = true
+            i += 1u64
+        } else if a.starts_with("-") {
+            fail bt_err(.InvalidArgs, "unknown flag '${a}'; run 'bloodtable --help'")
+        } else if path is .None {
+            path = .Some(a.clone())
+            i += 1u64
+        } else {
+            fail bt_err(.InvalidArgs, "unexpected extra positional argument '${a}'")
+        }
+    }
+
+    // For CLI file commands, default to unconfined unless --root is explicitly passed.
+    // For MCP, default strictly to --root <cwd> unless --allow-any-path is passed.
+    let scope = if cmd == "mcp" {
+        if allow_any {
+            RootScope.any()
+        } else if roots.len() == 0u64 {
+            RootScope.from_roots([cwd.clone()])?
+        } else {
+            RootScope.from_roots(roots.view_of())?
+        }
+    } else if roots.len() > 0u64 {
+        RootScope.from_roots(roots.view_of())?
+    } else {
+        RootScope.any()
+    }
+
+    if cmd == "mcp" {
+        return .Mcp { scope, budget }
+    }
+    let .Some(target_path) = path else {
+        fail bt_err(.InvalidArgs, "command '${cmd}' requires a dataset file path")
+    }
+    if cmd == "info" {
+        return .Info { path: target_path, table, format, scope, budget }
+    }
+    if cmd == "head" {
+        return .Head { path: target_path, table, offset, limit, columns, format, scope, budget }
+    }
+    if cmd == "stats" {
+        return .Stats { path: target_path, table, column, format, scope, budget }
+    }
+    if cmd == "query" {
+        return .Query { path: target_path, table, pred, sum_col, sql, columns, offset, limit, format, scope, budget }
+    }
+    if cmd == "open" {
+        return .Open { path: target_path, table, scope, budget }
+    }
+    if cmd == "bench-ui" {
+        return .BenchUi { path: target_path, frames, budget }
+    }
+    fail bt_err(.InvalidArgs, "unknown command '${cmd}'; run 'bloodtable --help'")
+}

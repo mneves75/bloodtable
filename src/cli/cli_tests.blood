@@ -1,0 +1,50 @@
+namespace bloodtable
+
+test "cli arg parser validates commands limits and roots" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.create_dir("/tmp")?
+        let c1 = parse_cli_args(["info", "a.csv", "--format", "json"], "/tmp")?
+        assert c1 is .Info { format: .Json, .. }
+
+        let c2 = parse_cli_args(["head", "a.csv", "--offset", "10", "--limit", "25", "--columns", "a, b"], "/tmp")?
+        if c2 is .Head { offset, limit, columns, .. } {
+            assert offset == 10u64
+            assert limit == 25u64
+            assert columns.len() == 2u64
+            assert columns[1] == "b"
+        } else {
+            assert false
+        }
+
+        let bad_lim = try parse_cli_args(["head", "a.csv", "--limit", "5000"], "/tmp")
+        assert bad_lim is .Err(_)
+
+        let bad_mb = try parse_cli_args(["info", "a.csv", "--max-file-mb", "1024"], "/tmp")
+        assert bad_mb is .Err(_)
+
+        let bad_flag = try parse_cli_args(["info", "a.csv", "--bogus"], "/tmp")
+        assert bad_flag is .Err(_)
+
+        let mcp_default = parse_cli_args(["mcp"], "/tmp")?
+        if mcp_default is .Mcp { scope, .. } {
+            assert !scope.allow_any
+            assert scope.roots.len() == 1u64
+        } else {
+            assert false
+        }
+
+        let mcp_any = parse_cli_args(["mcp", "--allow-any-path"], "/tmp")?
+        if mcp_any is .Mcp { scope, .. } {
+            assert scope.allow_any
+        } else {
+            assert false
+        }
+    }
+}
+
+test "json string escaping handles quotes backslashes and control chars" {
+    let b = std.bytes.Bytes.new()
+    push_json_str(mut b, "a\"b\\c\nd\te\u{01}")
+    let s = b.to_str()?
+    assert s == "\"a\\\"b\\\\c\\nd\\te\\u0001\""
+}
