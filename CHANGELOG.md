@@ -1,0 +1,26 @@
+# Changelog
+
+All notable changes to BloodTable are documented in this file.
+
+## [0.1.0] - 2026-12-28
+
+Initial public release of BloodTable, built with Blood `0.0.25` (`store vintage #e480e909`).
+
+### Added
+- **Local-only data engine** (`caps: [.Fs, .Stdio, .Env, .Clock, .Random]`, zero network, zero TLS, zero credentials):
+  - **CSV / TSV:** sparse-indexed `info`, `head`, exact column `stats`, and filtered `query --where`.
+  - **SQLite (incl. WAL):** read-only single-statement `info`, `head`, exact `stats`, `query --where`, and bounded `query --sql` with column (`256`), byte (`4 MiB` CLI / `512 KiB` MCP), file (`256 MiB` default / `512 MiB` ceiling), and step-boundary time (`5000 ms`) limits. Views are never auto-selected or auto-counted.
+  - **Arrow IPC / Feather v2:** File and Stream `info`, lazy `head`, exact `stats`, and `query --where`.
+  - **Parquet (flat schemas):** fast `info`, exact column `stats`/`sum`, and row-group-pruned integer `filter_sum`. Nested schemas and row-page browsing fail closed cleanly (`v1.1`).
+- **Unified CLI:** `info`, `head`, `stats`, `query`, and `open` with structured output formats.
+- **Dual-era read-only MCP stdio server** (`2025-11-25` + `2026-07-28`): root-confined (`--root`) tools `inspect_dataset`, `sample_rows`, `column_stats`, and `query_dataset` with `512 KiB` response cap and 1-slot CSV index cache.
+- **Native GPU `VList` GUI (`open`):** virtualized table grid for CSV, SQLite (with table switcher), and Arrow/Feather; Parquet summary/stats view with explicit `v1.1` banner.
+
+### Security & Verification
+- `mneves-security`: `PASS` on `770fab2` (plus unified root-scope denial message in `3f8ffa1`).
+- `mneves-verify` r2 (independent source-blind verification on `770fab2`): Criteria 1–4 `PASS`; Criterion 5 (GUI Retina) verified outside sandbox on macOS arm64 Retina `2.0x`.
+- Hardened-runtime signed native macOS arm64 binary (`7.4 MB`).
+
+### Known Limits
+- General nested Parquet row-page decoding is deferred to `v1.1`.
+- Linux build and Wayland/X11+wgpu runtime smoke tests have not been executed on macOS.
