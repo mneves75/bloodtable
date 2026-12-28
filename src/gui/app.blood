@@ -1,0 +1,66 @@
+namespace bloodtable
+
+pub fn run_gui_open(
+    path: str,
+    table_opt: Option<str>,
+    scope: RootScope,
+    budget: SafetyBudget,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, ui.WindowHost } {
+    let state = gui_load_initial(path, table_opt, scope, budget) catch {
+        BloodTableError { kind, message } => {
+            std.sys.Stdio.eprintln("error [${ErrorKind.label(kind)}]: ${message}")
+            return 1u8
+        }
+    }
+    let r = ui.app.Runner.open<ui.app.Main, GuiMsg>()
+    defer r.close()
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "BloodTable — ${state.path}", 1280.0, 800.0)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        gui_draw(state, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    gui_update_live(mut state, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
+}

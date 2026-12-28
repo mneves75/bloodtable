@@ -1,5 +1,19 @@
 namespace bloodtable
 
-pub fn main() -> u8 {
-    0u8
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
+    provide { ui.WindowHost } {
+        let cwd = std.path.resolve(".") catch { _ => "." }
+        let args = std.os.args()
+        let cmd = parse_cli_args(args.view_of(), cwd) catch {
+            BloodTableError { kind, message } => {
+                std.sys.Stdio.eprintln("error [${ErrorKind.label(kind)}]: ${message}")
+                let code = match kind {
+                    .InvalidArgs => 2u8,
+                    _ => 1u8,
+                }
+                return code
+            }
+        }
+        run_cli_command(move cmd)
+    }
 }

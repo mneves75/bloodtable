@@ -1,0 +1,239 @@
+namespace bloodtable
+
+priv fn gui_stats_list(s: GuiState) -> [ColumnStats] {
+    match s.data {
+        .Csv { .. } => s.csv_stats.view_of(),
+        .Table { stats, .. } => stats.view_of(),
+        .Parquet { stats, .. } => stats.view_of(),
+    }
+}
+
+priv fn gui_row_summary(s: GuiState) -> str {
+    if s.data is .Parquet {
+        return PARQUET_V1_LIMIT_NOTE
+    }
+    let cells = gui_cell_row_at(s, s.selected_row)
+    if cells.len() == 0u64 {
+        return "No row selected"
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("row ${s.selected_row}: ")
+    let limit = std.num.min(cells.len(), s.base_info.columns.len())
+    for i in 0..limit {
+        if i > 0u64 { b.push_str("  |  ") }
+        b.push_str(s.base_info.columns[i].name)
+        b.push_byte('=')
+        b.push_str(truncate_utf8(cells[i].replace("\n", "\\n"), 48u64))
+    }
+    truncate_utf8(b.into_str_lossy(), 220u64)
+}
+
+pub fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = ui.Theme.dark()
+    // Hoist all StyleIds outside loops and v.list!
+    let bg_root = v.style(ui.Style { bg: .Some(t.bg) })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+    let thead_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border: .Some(t.border)
+        border_w: 1.0
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let banner_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1f2937u32, 1.0))
+        border: .Some(ui.Color.from_rgb(0x3b82f6u32, 1.0))
+        border_w: 1.0
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+    let row_even = v.style(ui.Style {
+        bg: .Some(t.bg)
+        pad: ui.Insets.xy(10.0, 4.0)
+        hover_bg: .Some(t.surface)
+    })
+    let row_odd = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x141418u32, 1.0))
+        pad: ui.Insets.xy(10.0, 4.0)
+        hover_bg: .Some(t.surface)
+    })
+    let row_sel = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1e293bu32, 1.0))
+        border: .Some(t.border)
+        border_w: 1.0
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(t.text)
+        font: ui.Font { face: 2u8, size_pt: 13.0, explicit_face: true }
+    })
+    let badge_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xe2e8f0u32, 1.0))
+        bg: .Some(ui.Color.from_rgb(0x27272au32, 1.0))
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 2.0)
+        font: ui.Font { face: 4u8, size_pt: 11.0, explicit_face: true }
+    })
+    let cell_st = v.style(ui.Style {
+        color: .Some(t.text)
+        font: ui.Font { face: 4u8, size_pt: 12.0, explicit_face: true }
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(t.muted)
+        font: ui.Font { face: 4u8, size_pt: 11.0, explicit_face: true }
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 4.0
+        color: .Some(t.text)
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font { face: 4u8, size_pt: 12.0, explicit_face: true }
+    })
+
+    let col_start = s.col_offset
+    let col_end = gui_visible_col_end(s)
+    let fmt_lbl = DatasetFormat.label(s.base_info.format)
+    let total_cols = gui_column_count(s)
+    let at = s.vlist.shown()
+    let total_rows_txt = match s.base_info.row_count {
+        .Some(n) => "${n} rows",
+        .None => "${s.row_count} rows",
+    }
+
+    v.col("root", ui.Box { h: .Fill, style: bg_root }) { mut v =>
+        // Top toolbar
+        v.row("topbar", ui.Box { h: .Fixed(42.0), align: .Center, justify: .SpaceBetween, gap: 8.0, style: bar_st }) { mut v =>
+            v.row("left", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.text("fname", s.path, title_st)
+                v.text("fmt", fmt_lbl, badge_st)
+                v.text("counts", "${total_rows_txt} / ${total_cols} cols", muted_st)
+            }
+            v.row("right", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                if s.base_info.tables.len() > 1u64 {
+                    v.button("next_tbl", "Table: ${s.base_info.table_name}", .SwitchNextTable)
+                }
+                if !(s.data is .Parquet) {
+                    v.button("mode_grid", "Rows", .SetMode { mode: .Grid })
+                }
+                v.button("mode_stats", "Stats", .SetMode { mode: .SchemaStats })
+                v.button("col_prev", "< Cols", .ColPagePrev)
+                v.text("col_rng", "${col_start}..${col_end}/${total_cols}", muted_st)
+                v.button("col_next", "Cols >", .ColPageNext)
+            }
+        }
+
+        // Filter bar (flat files & SQLite)
+        if !(s.data is .Parquet) && s.mode is .Grid {
+            v.row("filterbar", ui.Box { h: .Fixed(40.0), align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+                v.text("flbl", "Filter:", muted_st)
+                v.field(
+                    "filter_input",
+                    "column == value",
+                    s.filter_text,
+                    ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: field_st },
+                    |move txt| GuiMsg.FilterChanged { text: txt },
+                )
+                v.button("apply_filter", "Apply", .ApplyFilter)
+                v.button("clear_filter", "Clear", .ClearFilter)
+            }
+        }
+
+        if s.data is .Parquet {
+            v.row("pq_banner", ui.Box { h: .Fixed(36.0), align: .Center, style: banner_st }) { mut v =>
+                v.text("pq_msg", "Parquet v1: flat schema, row groups (${s.base_info.row_group_count}), exact stats & integer filter_sum. Row-page browsing & nested schemas ship in v1.1.", cell_st)
+            }
+        }
+
+        if s.mode is .SchemaStats || s.data is .Parquet {
+            v.row("st_head", ui.Box { h: .Fixed(28.0), align: .Center, gap: 8.0, style: thead_st }) { mut v =>
+                v.text_box("sc", "column", .Fixed(180.0), .Hug, muted_st)
+                v.text_box("st", "type", .Fixed(110.0), .Hug, muted_st)
+                v.text_box("sn", "count", .Fixed(100.0), .Hug, muted_st)
+                v.text_box("snl", "nulls", .Fixed(90.0), .Hug, muted_st)
+                v.text_box("smn", "min", .Fill, .Hug, muted_st)
+                v.text_box("smx", "max", .Fill, .Hug, muted_st)
+                v.text_box("ssm", "sum", .Fixed(160.0), .Hug, muted_st)
+            }
+            v.scroll("stats_scroll", ui.Box { h: .Fill }) { mut v =>
+                let st_list = gui_stats_list(s)
+                if st_list.len() == 0u64 {
+                    v.row("st_empty", ui.Box { h: .Fixed(32.0), align: .Center, style: row_even }) { mut v =>
+                        v.text("em", "Click Stats to compute exact column statistics.", muted_st)
+                    }
+                } else {
+                    for i in 0..st_list.len() {
+                        let st = st_list[i]
+                        let r_st = if i % 2u64 == 0u64 { row_even } else { row_odd }
+                        let sum_txt = match st.sum_value { .Some(sv) => sv.clone(), .None => "-" }
+                        v.row_ix(i, ui.Box { h: .Fixed(GUI_ROW_H), align: .Center, gap: 8.0, style: r_st }) { mut v =>
+                            v.text_box("c", st.name, .Fixed(180.0), .Hug, cell_st)
+                            v.text_box("t", st.inferred_type, .Fixed(110.0), .Hug, muted_st)
+                            v.text_box("n", "${st.count}", .Fixed(100.0), .Hug, cell_st)
+                            v.text_box("nl", "${st.nulls}", .Fixed(90.0), .Hug, muted_st)
+                            v.text_box("mn", truncate_utf8(st.min_value, 36u64), .Fill, .Hug, cell_st)
+                            v.text_box("mx", truncate_utf8(st.max_value, 36u64), .Fill, .Hug, cell_st)
+                            v.text_box("sm", truncate_utf8(sum_txt, 24u64), .Fixed(160.0), .Hug, cell_st)
+                        }
+                    }
+                }
+            }
+        } else {
+            // Sticky table header row
+            v.row("thead", ui.Box { h: .Fixed(GUI_ROW_H), align: .Center, gap: 8.0, style: thead_st }) { mut v =>
+                v.text_box("rgutter", "#", .Fixed(68.0), .Hug, muted_st)
+                for ci in col_start..col_end {
+                    let cn = s.base_info.columns[ci].name
+                    v.text_box("h_${ci}", truncate_utf8(cn, 24u64), .Fill, .Hug, muted_st)
+                }
+            }
+            // Virtualized rows — formats only visible window at.first..at.end
+            v.list("grid", ui.Box { h: .Fill }, at) { mut v =>
+                for i in at.first..at.end {
+                    let r_st = if i == s.selected_row {
+                        row_sel
+                    } else if i % 2u64 == 0u64 {
+                        row_even
+                    } else {
+                        row_odd
+                    }
+                    let cells = gui_cell_row_at(s, i)
+                    v.row_ix(i, ui.Box { h: .Fixed(GUI_ROW_H), align: .Center, gap: 8.0, style: r_st }) { mut v =>
+                        v.on_click(.SelectRow { row: i })
+                        v.text_box("rn", "${i}", .Fixed(68.0), .Hug, muted_st)
+                        for ci in col_start..col_end {
+                            let val = if ci < cells.len() {
+                                truncate_utf8(cells[ci].replace("\n", "\\n"), 32u64)
+                            } else {
+                                ""
+                            }
+                            v.text_box("c_${ci}", val, .Fill, .Hug, cell_st)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom inspector & status bar
+        v.row("status", ui.Box { h: .Fixed(30.0), align: .Center, justify: .SpaceBetween, gap: 12.0, style: bar_st }) { mut v =>
+            v.text("detail", gui_row_summary(s), cell_st)
+            v.text("note", "${s.status_note} | vis ${at.first}..${at.end}", muted_st)
+        }
+
+        // Keyboard navigation
+        v.key(.Up, ui.Mods {}, .RowDelta { delta: -1i64 })
+        v.key(.Down, ui.Mods {}, .RowDelta { delta: 1i64 })
+        v.key(.PageUp, ui.Mods {}, .PageDelta { delta: -1i64 })
+        v.key(.PageDown, ui.Mods {}, .PageDelta { delta: 1i64 })
+        v.key(.Home, ui.Mods {}, .JumpTop)
+        v.key(.End, ui.Mods {}, .JumpBottom)
+        v.key(.Left, ui.Mods {}, .ColPagePrev)
+        v.key(.Right, ui.Mods {}, .ColPageNext)
+        v.key(.Enter, ui.Mods {}, .ApplyFilter)
+        v.key(.Escape, ui.Mods {}, .ClearFilter)
+    }
+}

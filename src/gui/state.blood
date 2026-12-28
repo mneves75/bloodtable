@@ -1,0 +1,271 @@
+namespace bloodtable
+
+pub const GUI_ROW_H: f32 = 28.0
+pub const GUI_COLS_PER_PAGE: u64 = 6u64
+pub const GUI_DEFAULT_VIEW_H: f32 = 640.0
+
+@derive(Copy, Eq, Show)
+pub enum GuiMode {
+    Grid
+    SchemaStats
+}
+
+@derive(Eq)
+pub enum GuiMsg {
+    RowDelta { delta: i64 }
+    PageDelta { delta: i64 }
+    JumpTop
+    JumpBottom
+    SelectRow { row: u64 }
+    ColPagePrev
+    ColPageNext
+    FilterChanged { text: str }
+    ApplyFilter
+    ClearFilter
+    SwitchNextTable
+    SetMode { mode: GuiMode }
+    Quit
+}
+
+pub enum GuiData {
+    Csv { ds: CsvDataset }
+    Table { format: DatasetFormat, info: DatasetInfo, rows: Vec<Vec<str>>, stats: Vec<ColumnStats> }
+    Parquet { info: DatasetInfo, stats: Vec<ColumnStats> }
+}
+
+pub struct GuiState {
+    pub path: str
+    pub scope: RootScope
+    pub budget: SafetyBudget
+    pub mode: GuiMode
+    pub data: GuiData
+    pub base_info: DatasetInfo
+    pub vlist: ui.VList
+    pub row_count: u64
+    pub col_offset: u64
+    pub cols_per_page: u64
+    pub selected_row: u64
+    pub filter_text: str
+    pub active_filter: Option<str>
+    pub filtered_rows: Option<Vec<Vec<str>>>
+    pub csv_stats: Vec<ColumnStats>
+    pub table_index: u64
+    pub status_note: str
+    pub is_bench: bool
+}
+
+pub fn make_vlist(row_count: u64, view_h: f32) -> ui.VList {
+    let row_u = ui.engine.units(GUI_ROW_H)
+    let heights: Vec<i64> = Vec.filled<i64>(row_count, row_u)
+    let heads: Vec<bool> = Vec.filled<bool>(row_count, false)
+    ui.VList.from(row_count, 0u64, heights, heads, view_h, 4.0)
+}
+
+pub fn gui_format_of(s: GuiState) -> DatasetFormat {
+    s.base_info.format
+}
+
+pub fn gui_column_count(s: GuiState) -> u64 {
+    s.base_info.columns.len()
+}
+
+pub fn gui_visible_col_end(s: GuiState) -> u64 {
+    let total = gui_column_count(s)
+    if total == 0u64 { return 0u64 }
+    let end = s.col_offset + s.cols_per_page
+    if end < total { end } else { total }
+}
+
+pub fn gui_cell_row_at(s: GuiState, row_idx: u64) -> Vec<str> {
+    if s.filtered_rows is .Some(fr) {
+        if row_idx < fr.len() {
+            return fr[row_idx].clone()
+        }
+        return []
+    }
+    match s.data {
+        .Csv { ds } => {
+            let sl = ds.sample_rows(row_idx, 1u64, []) catch { _ => return [] }
+            if sl.rows.len() > 0u64 { sl.rows[0].clone() } else { [] }
+        }
+        .Table { rows, .. } => {
+            if row_idx < rows.len() { rows[row_idx].clone() } else { [] }
+        }
+        .Parquet { .. } => []
+    }
+}
+
+pub fn gui_build_state_from_csv(path: str, move ds: CsvDataset, scope: RootScope, budget: SafetyBudget) -> GuiState {
+    let info = ds.info()
+    let rc = ds.row_count
+    GuiState {
+        path: path.clone(),
+        scope: scope.clone(),
+        budget,
+        mode: .Grid,
+        data: .Csv { ds },
+        base_info: info.clone(),
+        vlist: make_vlist(rc, GUI_DEFAULT_VIEW_H),
+        row_count: rc,
+        col_offset: 0u64,
+        cols_per_page: GUI_COLS_PER_PAGE,
+        selected_row: 0u64,
+        filter_text: "",
+        active_filter: .None,
+        filtered_rows: .None,
+        csv_stats: [],
+        table_index: 0u64,
+        status_note: "Loaded ${rc} CSV rows (sparse index stride ${CSV_INDEX_STRIDE})",
+        is_bench: false,
+    }
+}
+
+pub fn gui_build_state_from_parquet(path: str, info: DatasetInfo, move stats: Vec<ColumnStats>, scope: RootScope, budget: SafetyBudget) -> GuiState {
+    let rc = stats.len()
+    GuiState {
+        path: path.clone(),
+        scope: scope.clone(),
+        budget,
+        mode: .SchemaStats,
+        data: .Parquet { info: info.clone(), stats },
+        base_info: info.clone(),
+        vlist: make_vlist(rc, GUI_DEFAULT_VIEW_H),
+        row_count: rc,
+        col_offset: 0u64,
+        cols_per_page: GUI_COLS_PER_PAGE,
+        selected_row: 0u64,
+        filter_text: "",
+        active_filter: .None,
+        filtered_rows: .None,
+        csv_stats: [],
+        table_index: 0u64,
+        status_note: PARQUET_V1_LIMIT_NOTE,
+        is_bench: false,
+    }
+}
+
+pub fn gui_load_initial(
+    raw_path: str,
+    table_opt: Option<str>,
+    scope: RootScope,
+    budget: SafetyBudget,
+) -> GuiState needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let resolved = scope.check_path(raw_path)?
+    let head = peek_file_header(resolved, 32u64)?
+    let fmt = detect_format(resolved, head.view_of())?
+    match fmt {
+        .Csv | .Tsv => {
+            let raw = read_file_bounded_nofollow(resolved, budget)?
+            let data = std.bytes.Bytes.into_vec(move raw)
+            let st = std.sys.Fs.lstat(resolved) catch { _ => fail bt_err(.Io, "cannot stat '${resolved}'") }
+            let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
+            let ds = CsvDataset.from_owned(resolved, move data, fmt, budget, key, st.len, st.modified.ns)?
+            gui_build_state_from_csv(resolved, move ds, scope, budget)
+        }
+        .Parquet => {
+            let raw = read_file_bounded_nofollow(resolved, budget)?
+            let info = parquet_inspect_bytes(resolved, raw.view_of())?
+            let stats: Vec<ColumnStats> = []
+            for c in info.columns {
+                let s_res = try parquet_column_stats_bytes(resolved, raw.view_of(), c.name)
+                match s_res {
+                    .Ok(cs) => stats.push(cs),
+                    .Err(BloodTableError { message, .. }) => {
+                        stats.push(ColumnStats {
+                            name: c.name.clone(),
+                            inferred_type: c.type_label.clone(),
+                            count: 0u64,
+                            nulls: 0u64,
+                            min_value: "unsupported",
+                            max_value: truncate_utf8(message, 80u64),
+                            sum_value: .None,
+                        })
+                    }
+                }
+            }
+            gui_build_state_from_parquet(resolved, info, move stats, scope, budget)
+        }
+        .Sqlite => {
+            let info = sqlite_inspect(resolved, table_opt, budget)?
+            let sl = sqlite_sample_rows(resolved, .Some(info.table_name.clone()), [], 0u64, budget.max_rows_cli, budget)?
+            let stats: Vec<ColumnStats> = []
+            for c in info.columns {
+                if stats.len() < 16u64 {
+                    let cs_opt: Option<ColumnStats> = try sqlite_column_stats(resolved, .Some(info.table_name.clone()), c.name, budget)
+                    if cs_opt is .Some(cs) {
+                        stats.push(cs)
+                    }
+                }
+            }
+            let rc = sl.rows.len()
+            let t_idx = 0u64
+            for i in 0..info.tables.len() {
+                if info.tables[i].name == info.table_name { t_idx = i; break }
+            }
+            let total_note = match info.row_count {
+                .Some(n) => "Showing first ${rc} of ${n} rows (table '${info.table_name}')",
+                .None => "Showing ${rc} rows (table '${info.table_name}')",
+            }
+            GuiState {
+                path: resolved,
+                scope: scope.clone(),
+                budget,
+                mode: .Grid,
+                data: .Table { format: .Sqlite, info: info.clone(), rows: sl.rows, stats },
+                base_info: info.clone(),
+                vlist: make_vlist(rc, GUI_DEFAULT_VIEW_H),
+                row_count: rc,
+                col_offset: 0u64,
+                cols_per_page: GUI_COLS_PER_PAGE,
+                selected_row: 0u64,
+                filter_text: "",
+                active_filter: .None,
+                filtered_rows: .None,
+                csv_stats: [],
+                table_index: t_idx,
+                status_note: total_note,
+                is_bench: false,
+            }
+        }
+        .ArrowFile | .ArrowStream => {
+            let raw = read_file_bounded_nofollow(resolved, budget)?
+            let info = arrow_inspect_bytes(resolved, raw.view_of(), fmt, budget)?
+            let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
+            let sl = arrow_sample_rows_bytes(resolved, raw.view_of(), fmt, [], 0u64, budget.max_rows_cli, budget, key)?
+            let stats: Vec<ColumnStats> = []
+            for c in info.columns {
+                if stats.len() < 16u64 {
+                    let cs_opt: Option<ColumnStats> = try arrow_column_stats_bytes(resolved, raw.view_of(), fmt, c.name, budget, key)
+                    if cs_opt is .Some(cs) {
+                        stats.push(cs)
+                    }
+                }
+            }
+            let rc = sl.rows.len()
+            let total_note = match info.row_count {
+                .Some(n) => "Showing first ${rc} of ${n} Arrow rows (${info.batch_count} batches)",
+                .None => "Showing ${rc} Arrow rows",
+            }
+            GuiState {
+                path: resolved,
+                scope: scope.clone(),
+                budget,
+                mode: .Grid,
+                data: .Table { format: fmt, info: info.clone(), rows: sl.rows, stats },
+                base_info: info.clone(),
+                vlist: make_vlist(rc, GUI_DEFAULT_VIEW_H),
+                row_count: rc,
+                col_offset: 0u64,
+                cols_per_page: GUI_COLS_PER_PAGE,
+                selected_row: 0u64,
+                filter_text: "",
+                active_filter: .None,
+                filtered_rows: .None,
+                csv_stats: [],
+                table_index: 0u64,
+                status_note: total_note,
+                is_bench: false,
+            }
+        }
+    }
+}

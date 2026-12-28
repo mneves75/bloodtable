@@ -1,0 +1,220 @@
+namespace bloodtable
+
+@derive(Copy, Eq)
+enum BenchMsg {
+    ScrollTick
+}
+
+struct BenchState {
+    ds: CsvDataset
+    vlist: ui.VList
+    frame: u64
+    target_frames: u64
+    start_ns: u64
+    first_draw_ns: u64
+    draw_count: u64
+    draw_ns: Vec<u64>
+    tick_ns: Vec<u64>
+    last_tick_ns: u64
+    scale_seen: f32
+}
+
+priv fn fmt_ns_ms(ns: u64) -> str {
+    let whole = ns / 1_000_000u64
+    let frac = (ns % 1_000_000u64) / 10_000u64
+    if frac < 10u64 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+priv fn bench_draw(s: BenchState, mut v: ui.View<BenchMsg>) {
+    let t = ui.Theme.dark()
+    let bg_root = v.style(ui.Style { bg: .Some(t.bg) })
+    let hdr_st = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, pad: ui.Insets.xy(12.0, 6.0) })
+    let row_even = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.xy(10.0, 4.0) })
+    let row_odd = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x141418u32, 1.0)), pad: ui.Insets.xy(10.0, 4.0) })
+    let cell_st = v.style(ui.Style { color: .Some(t.text), font: ui.Font { face: 4u8, size_pt: 12.0, explicit_face: true } })
+    let muted_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font { face: 4u8, size_pt: 11.0, explicit_face: true } })
+    let at = s.vlist.shown()
+    let cols = std.num.min(s.ds.columns.len(), 6u64)
+
+    v.col("root", ui.Box { h: .Fill, style: bg_root }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(38.0), align: .Center, justify: .SpaceBetween, style: hdr_st }) { mut v =>
+            v.text("title", "BloodTable bench-ui (non-vsynced scroll ticks) — ${s.ds.row_count} rows", cell_st)
+            v.text("stat", "draws=${s.draw_count}/${s.target_frames} vis=${at.first}..${at.end} scale=${s.scale_seen}", muted_st)
+        }
+        v.row("thead", ui.Box { h: .Fixed(GUI_ROW_H), align: .Center, gap: 8.0, style: hdr_st }) { mut v =>
+            v.text_box("rg", "#", .Fixed(68.0), .Hug, muted_st)
+            for ci in 0..cols {
+                v.text_box("h_${ci}", s.ds.columns[ci].name, .Fill, .Hug, muted_st)
+            }
+        }
+        v.list("grid", ui.Box { h: .Fill }, at) { mut v =>
+            let sl = s.ds.sample_rows(at.first, at.end - at.first, []) catch { _ => return }
+            for off in 0..sl.rows.len() {
+                let row_idx = at.first + off
+                let st = if row_idx % 2u64 == 0u64 { row_even } else { row_odd }
+                let cells = sl.rows[off]
+                v.row_ix(row_idx, ui.Box { h: .Fixed(GUI_ROW_H), align: .Center, gap: 8.0, style: st }) { mut v =>
+                    v.text_box("rn", "${row_idx}", .Fixed(68.0), .Hug, muted_st)
+                    for ci in 0..cols {
+                        let txt = if ci < cells.len() { truncate_utf8(cells[ci], 32u64) } else { "" }
+                        v.text_box("c_${ci}", txt, .Fill, .Hug, cell_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn bench_on(mut s: BenchState, move msg: BenchMsg, mut cmds: ui.Cmds<BenchMsg>) {
+    match move msg {
+        .ScrollTick => {
+            let now = std.perf.now_ns()
+            if s.last_tick_ns > 0u64 {
+                s.tick_ns.push(now - s.last_tick_ns)
+            }
+            s.last_tick_ns = now
+            s.frame += 1u64
+            let _ = s.vlist.scroll_by(420.0)
+            if s.draw_count >= s.target_frames {
+                cmds.quit()
+            } else {
+                cmds.after(std.time.millis(1), .ScrollTick)
+            }
+        }
+    }
+}
+
+/// Runs a visible native window scroll benchmark, reporting actual `.Draw` latency and
+/// non-vsynced scroll-tick rate (never inflated FPS claims over display refresh).
+pub fn run_gui_bench(
+    raw_path: str,
+    target_frames: u64,
+    budget: SafetyBudget,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, ui.WindowHost } {
+    let t_start = std.perf.now_ns()
+    let scope = RootScope.any()
+    let resolved = scope.check_path(raw_path) catch {
+        BloodTableError { message, .. } => { std.sys.Stdio.eprintln("bench error: ${message}"); return 1u8 }
+    }
+    let raw = read_file_bounded_nofollow(resolved, budget) catch {
+        BloodTableError { message, .. } => { std.sys.Stdio.eprintln("bench read error: ${message}"); return 1u8 }
+    }
+    let data = std.bytes.Bytes.into_vec(move raw)
+    let t_read = std.perf.now_ns()
+    let key = std.crypto.SipKey.random() catch {
+        e => { std.sys.Stdio.eprintln("bench key error: ${e}"); return 1u8 }
+    }
+    let ds = CsvDataset.from_owned(resolved, move data, .Csv, budget, key, 0u64, 0i64) catch {
+        BloodTableError { message, .. } => { std.sys.Stdio.eprintln("bench csv error: ${message}"); return 1u8 }
+    }
+    let t_idx = std.perf.now_ns()
+    let rc = ds.row_count
+    let state = BenchState {
+        ds,
+        vlist: make_vlist(rc, 734.0),
+        frame: 0u64,
+        target_frames,
+        start_ns: t_start,
+        first_draw_ns: 0u64,
+        draw_count: 0u64,
+        draw_ns: [],
+        tick_ns: [],
+        last_tick_ns: 0u64,
+        scale_seen: 0.0,
+    }
+
+    let r = ui.app.Runner.open<ui.app.Main, BenchMsg>()
+    defer r.close()
+    let opened = false
+    let kicked = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, "BloodTable bench-ui", 1280.0, 800.0)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        if r.window(ui.app.MAIN) is .Some(info) {
+            state.scale_seen = info.scale
+        }
+        if !kicked {
+            kicked = true
+            let _ = r.send(mut state, ui.app.MAIN, .ScrollTick, bench_on)
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; break }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) { pump = move qp; continue }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let td0 = std.perf.now_ns()
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        bench_draw(state, mut lw.session.scene.draft)
+                    }
+                    let td1 = std.perf.now_ns()
+                    if state.first_draw_ns == 0u64 {
+                        state.first_draw_ns = td1
+                    }
+                    state.draw_ns.push(td1 - td0)
+                    state.draw_count += 1u64
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    bench_on(mut state, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => pump = .Done
+            }
+        }
+        if r.check_quit_after_step() { clean = true; break }
+        clean = true
+    }
+
+    let dsamples = state.draw_ns
+    dsamples.sort()
+    let dcount = dsamples.len()
+    let dtotal = 0u64
+    for x in dsamples { dtotal += x }
+    let dmin = if dcount > 0u64 { dsamples[0] } else { 0u64 }
+    let dmed = if dcount > 0u64 { dsamples[dcount / 2u64] } else { 0u64 }
+    let dp95 = if dcount > 0u64 { dsamples[(dcount * 95u64) / 100u64] } else { 0u64 }
+    let davg = if dcount > 0u64 { dtotal / dcount } else { 0u64 }
+
+    let tsamples = state.tick_ns
+    let ttotal = 0u64
+    for x in tsamples { ttotal += x }
+    let ticks_per_s = if ttotal > 0u64 {
+        (tsamples.len().to_f64() * 1_000_000_000.0) / ttotal.to_f64()
+    } else {
+        0.0
+    }
+    let cold_ms = if state.first_draw_ns > state.start_ns {
+        fmt_ns_ms(state.first_draw_ns - state.start_ns)
+    } else {
+        "0.00"
+    }
+
+    let out = """
+bench_ui: rows=${rc} draws=${dcount} ticks=${tsamples.len()} scale=${state.scale_seen}
+timing_ms: read=${fmt_ns_ms(t_read - t_start)} index=${fmt_ns_ms(t_idx - t_read)} cold_start_to_first_draw=${cold_ms}
+draw_pass_ms: min=${fmt_ns_ms(dmin)} med=${fmt_ns_ms(dmed)} p95=${fmt_ns_ms(dp95)} avg=${fmt_ns_ms(davg)}
+scroll_tick_rate_non_vsynced: ${ticks_per_s} ticks/s (UI update loop; not display-refresh FPS)
+"""
+    let _ = try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => () }
+    0u8
+}

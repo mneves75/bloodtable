@@ -1,0 +1,58 @@
+namespace bloodtable
+
+test "gui headless scene renders vlist pages columns filters and parquet notice" {
+    let body = "id,c1,c2,c3,c4,c5,c6,c7\n1,a,b,c,d,e,f,g\n2,x,y,z,w,v,u,t\n3,a,k,l,m,n,o,p\n"
+    let k = std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+    let ds = CsvDataset.open_bytes("demo.csv", std.bytes.of_str(body).view_of(), .Csv, SafetyBudget.default(), k)?
+    let s = gui_build_state_from_csv("demo.csv", move ds, RootScope.any(), SafetyBudget.default())
+
+    let w = ui.Scene.open<GuiMsg>(64, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, gui_draw)
+
+    // Horizontal column paging
+    assert s.col_offset == 0u64
+    let cmds = ui.Cmds.new<GuiMsg>()
+    gui_update_pure(mut s, .ColPageNext, mut cmds)
+    assert s.col_offset == 6u64
+    gui_update_pure(mut s, .ColPagePrev, mut cmds)
+    assert s.col_offset == 0u64
+
+    // Keyboard row movement & filter apply/clear
+    gui_update_pure(mut s, .RowDelta { delta: 1i64 }, mut cmds)
+    assert s.selected_row == 1u64
+    gui_update_pure(mut s, .JumpBottom, mut cmds)
+    assert s.selected_row == 2u64
+    gui_update_pure(mut s, .JumpTop, mut cmds)
+    assert s.selected_row == 0u64
+
+    gui_update_pure(mut s, .FilterChanged { text: "c1 == a" }, mut cmds)
+    gui_update_pure(mut s, .ApplyFilter, mut cmds)
+    assert s.row_count == 2u64
+    gui_update_pure(mut s, .ClearFilter, mut cmds)
+    assert s.row_count == 3u64
+
+    // Mode switch computes CSV stats
+    gui_update_pure(mut s, .SetMode { mode: .SchemaStats }, mut cmds)
+    assert s.mode is .SchemaStats
+    assert s.csv_stats.len() == 8u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, gui_draw)
+
+    // Parquet v1.1 notice view renders cleanly
+    let pq_info = DatasetInfo {
+        path: "flat.parquet",
+        format: .Parquet,
+        byte_len: 100u64,
+        table_name: "parquet",
+        tables: [TableSummary { name: "parquet", kind: "parquet_flat", row_count: .Some(1000u64) }],
+        row_count: .Some(1000u64),
+        batch_count: 0u64,
+        row_group_count: 4u64,
+        columns: [ColumnInfo { name: "id", type_label: "INT64", nullable: true }],
+        note: PARQUET_V1_LIMIT_NOTE,
+    }
+    let pq_stats: Vec<ColumnStats> = [ColumnStats { name: "id", inferred_type: "INT64", count: 1000u64, nulls: 0u64, min_value: "0", max_value: "999", sum_value: .Some("499500") }]
+    let pq_state = gui_build_state_from_parquet("flat.parquet", pq_info, move pq_stats, RootScope.any(), SafetyBudget.default())
+    let _ = w.step_with(pq_state, mut sh, ui.OutlineText {}, gui_draw)
+    assert pq_state.mode is .SchemaStats
+}
