@@ -57,7 +57,7 @@ pub fn RootScope.check_path(
             return resolved
         }
     }
-    fail bt_err(.Security, "path escapes allowed --root scope: ${raw_path}")
+    fail bt_err(.Security, "path denied or not accessible within allowed --root scope")
 }
 
 /// Checks file existence/size via `lstat`, then reads with `O_NOFOLLOW` and `SafetyBudget` cap.
