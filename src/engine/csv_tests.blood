@@ -52,6 +52,19 @@ test "csv column_stats downgrades cleanly on late text overflow and NaN" {
     let st_nan = ds.column_stats("late_nan")?
     assert st_nan.inferred_type == "text"
     assert st_nan.sum_value is .None
+
+    // Order-independent oversized integer check (float BEFORE >64-bit int must still yield text).
+    let rev = "v\n1.5\n9223372036854775809\n"
+    let rds = CsvDataset.open_bytes("rev.csv", std.bytes.of_str(rev).view_of(), .Csv, SafetyBudget.default(), k)?
+    let rs = rds.column_stats("v")?
+    assert rs.inferred_type == "text"
+    assert rs.sum_value is .None
+
+    // Null/empty and non-numeric cells must not satisfy numeric predicates.
+    assert !eval_cell_predicate("", .Lt, "10", false)
+    assert !eval_cell_predicate("", .Ne, "10", false)
+    assert !eval_cell_predicate("abc", .Lt, "10", false)
+    assert eval_cell_predicate("007", .Eq, "007", true)
 }
 
 test "csv query filters rows and computes optional exact sum" {

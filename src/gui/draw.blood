@@ -191,9 +191,11 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
                     v.text_box("h_${ci}", truncate_utf8(cn, 24u64), .Fill, .Hug, muted_st)
                 }
             }
-            // Virtualized rows — formats only visible window at.first..at.end
+            // Virtualized rows — batch-fetch visible window ONCE (shared path with bench-ui)
+            let win_rows = gui_window_rows(s, at.first, at.end - at.first)
             v.list("grid", ui.Box { h: .Fill }, at) { mut v =>
-                for i in at.first..at.end {
+                for off in 0..win_rows.len() {
+                    let i = at.first + off
                     let r_st = if i == s.selected_row {
                         row_sel
                     } else if i % 2u64 == 0u64 {
@@ -201,7 +203,7 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
                     } else {
                         row_odd
                     }
-                    let cells = gui_cell_row_at(s, i)
+                    let cells = win_rows[off]
                     v.row_ix(i, ui.Box { h: .Fixed(GUI_ROW_H), align: .Center, gap: 8.0, style: r_st }) { mut v =>
                         v.on_click(.SelectRow { row: i })
                         v.text_box("rn", "${i}", .Fixed(68.0), .Hug, muted_st)
@@ -214,6 +216,12 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
                             v.text_box("c_${ci}", val, .Fill, .Hug, cell_st)
                         }
                     }
+                }
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Wheel { dy, .. } => .Send(.WheelScroll { dy }),
+                    _ => .Pass,
                 }
             }
         }
@@ -235,5 +243,6 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
         v.key(.Right, ui.Mods {}, .ColPageNext)
         v.key(.Enter, ui.Mods {}, .ApplyFilter)
         v.key(.Escape, ui.Mods {}, .ClearFilter)
+        v.key(.Char { ch: 47u32 }, ui.Mods {}, .FocusFilter)
     }
 }

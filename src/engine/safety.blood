@@ -342,25 +342,25 @@ pub fn parse_predicate(raw: str) -> QueryPredicate fails { BloodTableError } {
             }
             let col = trimmed[0..op_start].trim()
             let val_raw = trimmed[op_start + op_len..n].trim()
-            let val = strip_matching_quotes(val_raw)
+            let (val, quoted) = strip_matching_quotes(val_raw)
             if col.is_empty() {
                 fail bt_err(.InvalidQuery, "missing column name in predicate '${trimmed}'")
             }
-            return QueryPredicate { column: col, op, value: val }
+            return QueryPredicate { column: col, op, value: val, quoted }
         }
         i += 1u64
     }
     fail bt_err(.InvalidQuery, "missing operator in predicate '${trimmed}'; expected '<col> <op> <val>'")
 }
 
-priv fn strip_matching_quotes(s: str) -> str {
+priv fn strip_matching_quotes(s: str) -> (str, bool) {
     let n = s.len()
     if n >= 2u64 {
         let first = s.byte(0u64)
         let last = s.byte(n - 1u64)
         if (first == '\'' && last == '\'') || (first == '"' && last == '"') {
-            return s[1..n - 1u64].clone()
+            return (s[1..n - 1u64].clone(), true)
         }
     }
-    s.clone()
+    (s.clone(), false)
 }

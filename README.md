@@ -48,12 +48,12 @@ Measured on 2026-12-28 with `blood 0.0.25 (store vintage #e480e909)`, hardened-r
 
 ### Visible Retina `VList` Viewer (`bench_500k.csv`, 500,000 rows × 8 cols, 22.43 MB)
 
-| Run | Read + Index | Cold start to first `.Draw` | `.Draw` pass (min / med / p95 / avg) | Scroll-tick rate (non-vsynced) | Max RSS | Peak footprint |
+| Run | Read + Index | Cold start to first scene + `after_draw` | `scene_build_and_after_draw_ms` (min / med / p95 / avg) | Scroll-tick rate (non-vsynced) | Max RSS | Peak footprint |
 | --- | --- | --- | --- | --- | --- | --- |
-| Cold | 3.75 ms + 2.88 ms | 254.41 ms | 0.01 / 0.08 / 0.25 / 0.10 ms | 114.19 ticks/s | 153.35 MB | 240.98 MB |
-| Warm | 5.24 ms + 4.11 ms | 102.19 ms | 0.02 / 0.08 / 0.24 / 0.09 ms | 116.19 ticks/s | 153.01 MB | 240.63 MB |
+| Cold | 4.98 ms + 4.57 ms | 291.66 ms | 0.01 / 0.05 / 0.13 / 0.61 ms | 110.46 ticks/s | 152.31 MB | 256.98 MB |
+| Warm | 5.19 ms + 3.07 ms | 154.77 ms | 0.02 / 0.10 / 0.28 / 0.26 ms | 115.81 ticks/s | 152.91 MB | 240.88 MB |
 
-*Note on measurement honesty:* `bench-ui` drives scrolling via a non-vsynced `cmds.after(1ms)` update loop, so throughput is reported as **UI scroll-tick rate (`ticks/s`) and `.Draw` render-pass latency**, never display-refresh FPS.
+*Note on measurement honesty:* `bench-ui` shares the viewer's batched `gui_window_rows` path and drives scrolling via a non-vsynced `cmds.after(1ms)` update loop, so throughput is reported as **UI scroll-tick rate (`ticks/s`) and `scene_build_and_after_draw_ms`**, never display-refresh FPS.
 
 ### CLI Wall-Clock Time (median of 3 full-process runs, JSON output)
 
@@ -82,7 +82,7 @@ Measured on 2026-12-28 with `blood 0.0.25 (store vintage #e480e909)`, hardened-r
 
 - **Capability boundary:** `package.blood` excludes `.Net`, `.Process`, and `.Db`, and does not depend on `ui.desktop` (`otool -L out/bloodtable` links zero `Security.framework` / TLS / network libraries).
 - **Root confinement & symlinks:** MCP confines paths via `std.path.resolve` + `std.path.is_under_in`. Flat-file reads always use `std.sys.Fs.read_regular_bounded_nofollow` (blocks final-component symlink swaps and FIFOs). SQLite `lstat`-checks main DB and existing `-wal`/`-shm`/`-journal` sidecars before opening. *Known OS-primitive limit:* Blood `std.sys.Fs` does not expose `openat2`/`O_BENEATH`, so intermediate-directory symlink swaps by a concurrent local writer inside `--root` cannot be eliminated in pure Blood.
-- **Read-only SQLite:** Opens exclusively via `bsqlite.Database.open_with_key` (random `SipKey`) with `Database.prepare` (single statement) + `Statement.step` enforcing both row cap and `max_sql_time_ms` (5000 ms), backed by a leading-token (`SELECT`/`WITH`/`VALUES`) guard.
+- **Read-only SQLite:** Opens exclusively via `bsqlite.Database.open_with_key` (random `SipKey`) with `Database.prepare` (single statement) + `Statement.step` enforcing both row cap and `max_sql_time_ms` (5000 ms) **between step calls** (`bsqlite` `0.0.25` exposes no mid-step progress/interrupt callback, so a single blocking aggregate/sort runs to completion inside `bsqlite`), backed by a leading-token (`SELECT`/`WITH`/`VALUES`) guard.
 - **Aggregate budgets (v1 in-memory bounded):** `max_file_bytes = 256 MiB` default (ceiling `512 MiB` via `--max-file-mb`), `max_rows_cli = 1000`, `max_rows_mcp = 200`, `max_mcp_message_bytes = 4 MiB`, `max_mcp_response_bytes = 512 KiB`, `max_cell_bytes = 4096`, Arrow `IpcReadOptions { max_message_bytes: 64 MiB, max_decompressed_bytes: 256 MiB }`.
 - **Untrusted keys:** Column lookup maps use `std.SecureMap` (SipHash).
 

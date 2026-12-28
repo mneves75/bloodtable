@@ -24,7 +24,8 @@ pub enum GuiMsg {
     ClearFilter
     SwitchNextTable
     SetMode { mode: GuiMode }
-    Quit
+    WheelScroll { dy: f32 }
+    FocusFilter
 }
 
 pub enum GuiData {
@@ -51,7 +52,6 @@ pub struct GuiState {
     pub csv_stats: Vec<ColumnStats>
     pub table_index: u64
     pub status_note: str
-    pub is_bench: bool
 }
 
 pub fn make_vlist(row_count: u64, view_h: f32) -> ui.VList {
@@ -59,10 +59,6 @@ pub fn make_vlist(row_count: u64, view_h: f32) -> ui.VList {
     let heights: Vec<i64> = Vec.filled<i64>(row_count, row_u)
     let heads: Vec<bool> = Vec.filled<bool>(row_count, false)
     ui.VList.from(row_count, 0u64, heights, heads, view_h, 4.0)
-}
-
-pub fn gui_format_of(s: GuiState) -> DatasetFormat {
-    s.base_info.format
 }
 
 pub fn gui_column_count(s: GuiState) -> u64 {
@@ -76,23 +72,37 @@ pub fn gui_visible_col_end(s: GuiState) -> u64 {
     if end < total { end } else { total }
 }
 
-pub fn gui_cell_row_at(s: GuiState, row_idx: u64) -> Vec<str> {
+/// Fetches a contiguous visible window in ONE engine call (shared by `gui_draw` and `bench-ui`).
+pub fn gui_window_rows(s: GuiState, first: u64, count: u64) -> Vec<Vec<str>> {
+    if count == 0u64 { return [] }
     if s.filtered_rows is .Some(fr) {
-        if row_idx < fr.len() {
-            return fr[row_idx].clone()
+        let out: Vec<Vec<str>> = []
+        let end = std.num.min(first + count, fr.len())
+        for i in first..end {
+            out.push(fr[i].clone())
         }
-        return []
+        return out
     }
     match s.data {
         .Csv { ds } => {
-            let sl = ds.sample_rows(row_idx, 1u64, []) catch { _ => return [] }
-            if sl.rows.len() > 0u64 { sl.rows[0].clone() } else { [] }
+            let sl = ds.sample_rows(first, count, []) catch { _ => return [] }
+            sl.rows
         }
         .Table { rows, .. } => {
-            if row_idx < rows.len() { rows[row_idx].clone() } else { [] }
+            let out: Vec<Vec<str>> = []
+            let end = std.num.min(first + count, rows.len())
+            for i in first..end {
+                out.push(rows[i].clone())
+            }
+            out
         }
         .Parquet { .. } => []
     }
+}
+
+pub fn gui_cell_row_at(s: GuiState, row_idx: u64) -> Vec<str> {
+    let w = gui_window_rows(s, row_idx, 1u64)
+    if w.len() > 0u64 { w[0].clone() } else { [] }
 }
 
 pub fn gui_build_state_from_csv(path: str, move ds: CsvDataset, scope: RootScope, budget: SafetyBudget) -> GuiState {
@@ -116,7 +126,6 @@ pub fn gui_build_state_from_csv(path: str, move ds: CsvDataset, scope: RootScope
         csv_stats: [],
         table_index: 0u64,
         status_note: "Loaded ${rc} CSV rows (sparse index stride ${CSV_INDEX_STRIDE})",
-        is_bench: false,
     }
 }
 
@@ -140,7 +149,6 @@ pub fn gui_build_state_from_parquet(path: str, info: DatasetInfo, move stats: Ve
         csv_stats: [],
         table_index: 0u64,
         status_note: PARQUET_V1_LIMIT_NOTE,
-        is_bench: false,
     }
 }
 
@@ -190,7 +198,7 @@ pub fn gui_load_initial(
             let sl = sqlite_sample_rows(resolved, .Some(info.table_name.clone()), [], 0u64, budget.max_rows_cli, budget)?
             let stats: Vec<ColumnStats> = []
             for c in info.columns {
-                if stats.len() < 16u64 {
+                if stats.len() < 64u64 {
                     let cs_opt: Option<ColumnStats> = try sqlite_column_stats(resolved, .Some(info.table_name.clone()), c.name, budget)
                     if cs_opt is .Some(cs) {
                         stats.push(cs)
@@ -224,7 +232,6 @@ pub fn gui_load_initial(
                 csv_stats: [],
                 table_index: t_idx,
                 status_note: total_note,
-                is_bench: false,
             }
         }
         .ArrowFile | .ArrowStream => {
@@ -232,15 +239,7 @@ pub fn gui_load_initial(
             let info = arrow_inspect_bytes(resolved, raw.view_of(), fmt, budget)?
             let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
             let sl = arrow_sample_rows_bytes(resolved, raw.view_of(), fmt, [], 0u64, budget.max_rows_cli, budget, key)?
-            let stats: Vec<ColumnStats> = []
-            for c in info.columns {
-                if stats.len() < 16u64 {
-                    let cs_opt: Option<ColumnStats> = try arrow_column_stats_bytes(resolved, raw.view_of(), fmt, c.name, budget, key)
-                    if cs_opt is .Some(cs) {
-                        stats.push(cs)
-                    }
-                }
-            }
+            let stats = arrow_all_column_stats_bytes(resolved, raw.view_of(), fmt, budget)?
             let rc = sl.rows.len()
             let total_note = match info.row_count {
                 .Some(n) => "Showing first ${rc} of ${n} Arrow rows (${info.batch_count} batches)",
@@ -264,7 +263,6 @@ pub fn gui_load_initial(
                 csv_stats: [],
                 table_index: 0u64,
                 status_note: total_note,
-                is_bench: false,
             }
         }
     }

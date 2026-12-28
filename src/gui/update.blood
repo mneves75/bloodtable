@@ -53,7 +53,7 @@ priv fn gui_apply_filter(mut s: GuiState) {
             let out: Vec<Vec<str>> = []
             for r in rows {
                 let cell = if ci < r.len() { r[ci] } else { "" }
-                if eval_cell_predicate(cell, pred.op, pred.value) {
+                if eval_cell_predicate(cell, pred.op, pred.value, pred.quoted) {
                     out.push(r.clone())
                 }
             }
@@ -128,11 +128,7 @@ pub fn gui_update_pure(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiM
             gui_apply_filter(mut s)
         }
         .SwitchNextTable => {
-            let nt = s.base_info.tables.len()
-            if nt > 1u64 {
-                s.table_index = (s.table_index + 1u64) % nt
-                s.status_note = "Selected table '${s.base_info.tables[s.table_index].name}' (reopen with --table to reload)"
-            }
+            s.status_note = "Use live viewer to reload next SQLite table"
         }
         .SetMode { mode } => {
             s.mode = mode
@@ -140,20 +136,31 @@ pub fn gui_update_pure(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiM
                 if s.data is .Csv { ds } {
                     if s.csv_stats.len() == 0u64 {
                         let out: Vec<ColumnStats> = []
-                        for c in ds.columns {
-                            if out.len() < 16u64 {
-                                let cs_opt: Option<ColumnStats> = try ds.column_stats(c.name)
-                                if cs_opt is .Some(cs) {
-                                    out.push(cs)
-                                }
+                        let failed = 0u64
+                        let cap = std.num.min(ds.columns.len(), 64u64)
+                        for ci in 0..cap {
+                            let s_res = try ds.column_stats_at(ci, ds.columns[ci].name)
+                            match s_res {
+                                .Ok(cs) => out.push(cs),
+                                .Err(_) => failed += 1u64,
                             }
                         }
                         s.csv_stats = out
+                        if ds.columns.len() > 64u64 {
+                            s.status_note = "Showing stats for first 64 of ${ds.columns.len()} columns (${failed} failed)"
+                        } else if failed > 0u64 {
+                            s.status_note = "Computed stats for ${s.csv_stats.len()} columns (${failed} failed)"
+                        }
                     }
                 }
             }
         }
-        .Quit => cmds.quit()
+        .WheelScroll { dy } => {
+            let _ = s.vlist.scroll_by(dy)
+        }
+        .FocusFilter => {
+            cmds.focus(ui.key("root").child("filterbar").child("filter_input"))
+        }
     }
 }
 

@@ -276,25 +276,50 @@ priv fn compare_str_lex(a: str, b: str) -> i64 {
     }
 }
 
-pub fn eval_cell_predicate(cell: str, op: QueryOp, target: str) -> bool {
-    let ci: Option<i64> = try std.num.parse_i64(cell)
-    let ti: Option<i64> = try std.num.parse_i64(target)
-    if ci is .Some(a) && ti is .Some(b) {
-        let ord = if a < b { -1i64 } else if a > b { 1i64 } else { 0i64 }
-        return cmp_ordering_matches(ord, op)
+pub fn eval_cell_predicate(cell: str, op: QueryOp, target: str, quoted: bool = false) -> bool {
+    if cell.is_empty() {
+        return false
     }
-    let cf = parse_finite_f64(cell)
+    if quoted {
+        return cmp_ordering_matches(compare_str_lex(cell, target), op)
+    }
+    let ti: Option<i64> = try std.num.parse_i64(target)
+    if ti is .Some(b) {
+        let ci: Option<i64> = try std.num.parse_i64(cell)
+        if ci is .Some(a) {
+            let ord = if a < b { -1i64 } else if a > b { 1i64 } else { 0i64 }
+            return cmp_ordering_matches(ord, op)
+        }
+        let cf = parse_finite_f64(cell)
+        if cf is .Some(af) {
+            if is_pure_int_syntax(cell) { return false }
+            let bf = b.to_f64()
+            let ord = if af < bf { -1i64 } else if af > bf { 1i64 } else { 0i64 }
+            return cmp_ordering_matches(ord, op)
+        }
+        return false
+    }
     let tf = parse_finite_f64(target)
-    if cf is .Some(a) && tf is .Some(b) {
-        let ord = if a < b { -1i64 } else if a > b { 1i64 } else { 0i64 }
-        return cmp_ordering_matches(ord, op)
+    if tf is .Some(b) {
+        let cf = parse_finite_f64(cell)
+        if cf is .Some(a) {
+            if is_pure_int_syntax(cell) {
+                let ci: Option<i64> = try std.num.parse_i64(cell)
+                if ci is .None { return false }
+            }
+            let ord = if a < b { -1i64 } else if a > b { 1i64 } else { 0i64 }
+            return cmp_ordering_matches(ord, op)
+        }
+        return false
     }
     cmp_ordering_matches(compare_str_lex(cell, target), op)
 }
 
-/// Full-column exact statistics scan (no sampled type guess; downgrades cleanly to `text`).
-pub fn CsvDataset.column_stats(ds: CsvDataset, col_name: str) -> ColumnStats fails { BloodTableError } {
-    let col_idx = csv_col_index(ds, col_name)?
+/// Computes exact statistics for column by ordinal (safe for duplicate headers).
+pub fn CsvDataset.column_stats_at(ds: CsvDataset, col_idx: u64, col_name: str) -> ColumnStats fails { BloodTableError } {
+    if col_idx >= ds.columns.len() {
+        fail bt_err(.InvalidQuery, "column ordinal ${col_idx} out of range in '${ds.path}'")
+    }
     let cur = csv.Cursor.new(ds.data_start, 1u64)
     let rec = csv.OwnedRecord.new()
     let bytes = ds.data.view_of()
@@ -337,10 +362,12 @@ pub fn CsvDataset.column_stats(ds: CsvDataset, col_name: str) -> ColumnStats fai
             if compare_str_lex(raw_cell, min_s) < 0i64 { min_s = raw_cell.clone() }
             if compare_str_lex(raw_cell, max_s) > 0i64 { max_s = raw_cell.clone() }
         }
-        if all_int {
-            let pi: Option<i64> = try std.num.parse_i64(raw_cell)
-            match pi {
-                .Some(v) => {
+        let cell_is_i64 = false
+        let pi: Option<i64> = try std.num.parse_i64(raw_cell)
+        match pi {
+            .Some(v) => {
+                cell_is_i64 = true
+                if all_int {
                     if !has_any {
                         min_i = v
                         max_i = v
@@ -350,15 +377,16 @@ pub fn CsvDataset.column_stats(ds: CsvDataset, col_name: str) -> ColumnStats fai
                     }
                     sum_i.add_i64(v)
                 }
-                .None => {
-                    all_int = false
-                    // Avoid silently losing precision by promoting >64-bit integer strings to f64.
-                    if is_pure_int_syntax(raw_cell) {
-                        all_float = false
-                    }
+            }
+            .None => {
+                all_int = false
+                // Order-independent check: never silently round >64-bit integers to f64.
+                if is_pure_int_syntax(raw_cell) {
+                    all_float = false
                 }
             }
         }
+        let _ = cell_is_i64
         if all_float {
             match parse_finite_f64(raw_cell) {
                 .Some(fv) => {
@@ -426,6 +454,12 @@ pub fn CsvDataset.column_stats(ds: CsvDataset, col_name: str) -> ColumnStats fai
     }
 }
 
+/// Full-column exact statistics scan by column name (no sampled type guess; downgrades cleanly to `text`).
+pub fn CsvDataset.column_stats(ds: CsvDataset, col_name: str) -> ColumnStats fails { BloodTableError } {
+    let col_idx = csv_col_index(ds, col_name)?
+    ds.column_stats_at(col_idx, col_name)?
+}
+
 pub fn CsvDataset.query(
     ds: CsvDataset,
     pred_opt: Option<QueryPredicate>,
@@ -465,7 +499,7 @@ pub fn CsvDataset.query(
         let passes = true
         if pred_opt is .Some(p) && pred_idx is .Some(pi) {
             let cell = if pi < rec.len() { bytes_to_lossy_str(rec.field(pi)) } else { "" }
-            passes = eval_cell_predicate(cell, p.op, p.value)
+            passes = eval_cell_predicate(cell, p.op, p.value, p.quoted)
         }
         if !passes {
             continue
@@ -474,11 +508,16 @@ pub fn CsvDataset.query(
             let scell = bytes_to_lossy_str(rec.field(si))
             if !scell.is_empty() {
                 sum_has_any = true
-                if sum_all_int {
-                    let pv: Option<i64> = try std.num.parse_i64(scell)
-                    match pv {
-                        .Some(v) => sum_i.add_i64(v),
-                        .None => sum_all_int = false,
+                let pv: Option<i64> = try std.num.parse_i64(scell)
+                match pv {
+                    .Some(v) => {
+                        if sum_all_int { sum_i.add_i64(v) }
+                    }
+                    .None => {
+                        sum_all_int = false
+                        if is_pure_int_syntax(scell) {
+                            sum_all_float = false
+                        }
                     }
                 }
                 if sum_all_float {

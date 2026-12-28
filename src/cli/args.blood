@@ -19,7 +19,7 @@ pub enum CliCommand {
     Query { path: str, table: Option<str>, pred: Option<QueryPredicate>, sum_col: Option<str>, sql: Option<str>, columns: Vec<str>, offset: u64, limit: u64, format: OutputFormat, scope: RootScope, budget: SafetyBudget }
     Open { path: str, table: Option<str>, scope: RootScope, budget: SafetyBudget }
     Mcp { scope: RootScope, budget: SafetyBudget }
-    BenchUi { path: str, frames: u64, budget: SafetyBudget }
+    BenchUi { path: str, frames: u64, scope: RootScope, budget: SafetyBudget }
 }
 
 priv fn parse_output_format(s: str) -> OutputFormat fails { BloodTableError } {
@@ -145,6 +145,20 @@ pub fn parse_cli_args(args: [str], cwd: str) -> CliCommand needs { std.sys.Fs } 
         }
     }
 
+    let is_known = cmd == "info" || cmd == "head" || cmd == "stats" || cmd == "query" || cmd == "open" || cmd == "mcp" || cmd == "bench-ui"
+    if !is_known {
+        fail bt_err(.InvalidArgs, "unknown command '${cmd}'; run 'bloodtable --help'")
+    }
+    if allow_any && cmd != "mcp" {
+        fail bt_err(.InvalidArgs, "--allow-any-path is only valid with 'mcp'")
+    }
+    if sql is .Some(_) && cmd != "query" {
+        fail bt_err(.InvalidArgs, "--sql is only valid with 'query'")
+    }
+    if cmd == "mcp" && path is .Some(extra) {
+        fail bt_err(.InvalidArgs, "command 'mcp' does not accept a positional path ('${extra}')")
+    }
+
     // For CLI file commands, default to unconfined unless --root is explicitly passed.
     // For MCP, default strictly to --root <cwd> unless --allow-any-path is passed.
     let scope = if cmd == "mcp" {
@@ -182,8 +196,5 @@ pub fn parse_cli_args(args: [str], cwd: str) -> CliCommand needs { std.sys.Fs } 
     if cmd == "open" {
         return .Open { path: target_path, table, scope, budget }
     }
-    if cmd == "bench-ui" {
-        return .BenchUi { path: target_path, frames, budget }
-    }
-    fail bt_err(.InvalidArgs, "unknown command '${cmd}'; run 'bloodtable --help'")
+    .BenchUi { path: target_path, frames, scope, budget }
 }

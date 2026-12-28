@@ -52,4 +52,7 @@ test "arrow file and stream round-trip inspect sample stats and query" {
 
     let bad = try arrow_inspect_bytes("bad.feather", b"ARROW1\0\0broken", .ArrowFile, budget)
     assert bad is .Err(_)
+
+    assert format_decimal128_scaled(12345u64, 0i64, 2i8) == "123.45"
+    assert format_decimal128_scaled(5u64, 0i64, 2i8) == "0.05"
 }

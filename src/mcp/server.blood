@@ -71,7 +71,11 @@ pub fn run_mcp_server(scope: RootScope, budget: SafetyBudget) -> u8 needs { std.
                 let name = call.name.clone()
                 let cid = call.id
                 let out = handle_mcp_tool(name, call, scope, budget, mut cache)
-                let _ = session.reply_tool(cid, move out)
+                match session.reply_tool(cid, move out) {
+                    .Queued => (),
+                    .Cancelled => (),
+                    .Unknown => std.sys.Stdio.eprintln("mcp warning: reply_tool returned Unknown for call"),
+                }
             }
             _ => ()
         }

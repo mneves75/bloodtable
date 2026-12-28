@@ -161,6 +161,7 @@ pub struct QueryPredicate {
     pub column: str
     pub op: QueryOp
     pub value: str
+    pub quoted: bool = false
 }
 
 /// Unified result returned by `query_dataset`.

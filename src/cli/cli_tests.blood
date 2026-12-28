@@ -25,6 +25,26 @@ test "cli arg parser validates commands limits and roots" {
         let bad_flag = try parse_cli_args(["info", "a.csv", "--bogus"], "/tmp")
         assert bad_flag is .Err(_)
 
+        let unknown_cmd = try parse_cli_args(["bogus"], "/tmp")
+        if unknown_cmd is .Err(BloodTableError { message, .. }) {
+            assert message.contains("unknown command")
+        } else {
+            assert false
+        }
+
+        let bad_bench_any = try parse_cli_args(["bench-ui", "a.csv", "--allow-any-path"], "/tmp")
+        assert bad_bench_any is .Err(_)
+
+        let bench_scoped = parse_cli_args(["bench-ui", "a.csv", "--root", "/tmp"], "/tmp")?
+        if bench_scoped is .BenchUi { scope, .. } {
+            assert !scope.allow_any
+        } else {
+            assert false
+        }
+
+        let bad_info_sql = try parse_cli_args(["info", "a.csv", "--sql", "SELECT 1"], "/tmp")
+        assert bad_info_sql is .Err(_)
+
         let mcp_default = parse_cli_args(["mcp"], "/tmp")?
         if mcp_default is .Mcp { scope, .. } {
             assert !scope.allow_any
@@ -47,4 +67,19 @@ test "json string escaping handles quotes backslashes and control chars" {
     push_json_str(mut b, "a\"b\\c\nd\te\u{01}")
     let s = b.to_str()?
     assert s == "\"a\\\"b\\\\c\\nd\\te\\u0001\""
+}
+
+test "format_query tsv emits matched_count and sum metadata" {
+    let q = QueryResult {
+        format: .Parquet,
+        table_name: "parquet",
+        matched_count: 25000u64,
+        slice: RowSlice { table_name: "parquet", columns: ["matched_count"], rows: [["25000"]], offset: 0u64, limit: 1u64, total_rows: .Some(1u64), truncated: false },
+        sum_column: .Some("id"),
+        sum_value: .Some("3125000000"),
+        note: "row-group pruned",
+    }
+    let tsv = format_query(q, .Tsv)
+    assert tsv.contains("meta\tmatched_count\t25000")
+    assert tsv.contains("meta\tsum(id)\t3125000000")
 }

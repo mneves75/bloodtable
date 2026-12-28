@@ -311,7 +311,23 @@ pub fn format_query(q: QueryResult, fmt: OutputFormat) -> str {
     }
     let b = std.bytes.Bytes.new()
     b.push_str(format_row_slice(DatasetFormat.label(q.format), q.slice, fmt))
-    if fmt is .Table {
+    if fmt is .Tsv {
+        b.push_str("meta\tmatched_count\t${q.matched_count}\n")
+        b.push_str("meta\ttruncated\t")
+        b.push_str(if q.slice.truncated { "true\n" } else { "false\n" })
+        if q.sum_column is .Some(sc) && q.sum_value is .Some(sv) {
+            b.push_str("meta\tsum(")
+            push_tsv_cell(mut b, sc)
+            b.push_str(")\t")
+            push_tsv_cell(mut b, sv)
+            b.push_byte('\n')
+        }
+        if !q.note.is_empty() {
+            b.push_str("meta\tnote\t")
+            push_tsv_cell(mut b, q.note)
+            b.push_byte('\n')
+        }
+    } else if fmt is .Table {
         b.push_str("matched: ${q.matched_count}\n")
         if q.sum_column is .Some(sc) && q.sum_value is .Some(sv) {
             b.push_str("sum(${sc}): ${sv}\n")

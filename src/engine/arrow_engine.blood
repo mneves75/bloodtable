@@ -54,6 +54,31 @@ priv fn arrow_columns_of(schema: arrow.Schema) -> Vec<ColumnInfo> {
     cols
 }
 
+priv fn format_decimal128_scaled(lo: u64, hi: i64, scale: i8) -> str {
+    let raw = i128_decimal_str(parquet.I128 { lo, hi })
+    if scale <= 0i8 {
+        return raw
+    }
+    let sc = scale.to_u64()
+    let neg = raw.starts_with("-")
+    let digits = if neg { raw[1..raw.len()].clone() } else { raw }
+    let b = std.bytes.Bytes.new()
+    if neg { b.push_byte('-') }
+    if digits.len() <= sc {
+        b.push_str("0.")
+        for _ in 0..(sc - digits.len()) {
+            b.push_byte('0')
+        }
+        b.push_str(digits)
+    } else {
+        let split = digits.len() - sc
+        b.push_str(digits[0..split])
+        b.push_byte('.')
+        b.push_str(digits[split..digits.len()])
+    }
+    b.into_str_lossy()
+}
+
 priv fn format_arrow_primitive(pa: arrow.PrimitiveArray, i: u64) -> str {
     if !pa.is_valid(i) {
         return ""
@@ -69,16 +94,15 @@ priv fn format_arrow_primitive(pa: arrow.PrimitiveArray, i: u64) -> str {
         .UInt64 => "${pa.u64_at(i)}",
         .Float32 => "${pa.f32_at(i)}",
         .Float64 => "${pa.f64_at(i)}",
-        .Date32 => "date32:${pa.i32_at(i)}",
-        .Date64 => "date64:${pa.i64_at(i)}",
+        .Date32 => "${pa.i32_at(i)}",
+        .Date64 => "${pa.i64_at(i)}",
         .Time32 { .. } => "${pa.i32_at(i)}",
         .Time64 { .. } => "${pa.i64_at(i)}",
         .Timestamp { .. } => "${pa.i64_at(i)}",
         .Duration { .. } => "${pa.i64_at(i)}",
-        .Decimal128 { .. } => {
+        .Decimal128 { scale, .. } => {
             let (lo, hi) = pa.decimal128_at(i)
-            let v = parquet.I128 { lo, hi }
-            i128_decimal_str(v)
+            format_decimal128_scaled(lo, hi, scale)
         }
         _ => "?",
     }
@@ -314,19 +338,13 @@ pub fn arrow_sample_rows_bytes(
     }
 }
 
-pub fn arrow_column_stats_bytes(
-    path: str,
-    bytes: [u8],
-    format: DatasetFormat,
+priv fn arrow_stats_from_batches(
+    batches: [arrow.RecordBatch],
+    col_idx: u64,
     col_name: str,
-    budget: SafetyBudget,
-    sip_key: std.crypto.SipKey,
-) -> ColumnStats fails { BloodTableError } {
-    let (schema, batches, _) = read_arrow_batches(path, bytes, format, budget)?
-    let col_map = build_arrow_col_map(schema, sip_key)
-    let col_idx = arrow_col_index(schema, col_map, col_name, path)?
-    let type_lbl = arrow_type_label(schema.fields[col_idx].data_type)
-
+    type_lbl: str,
+    max_cell_bytes: u64,
+) -> ColumnStats {
     let count = 0u64
     let nulls = 0u64
     let has_any = false
@@ -349,7 +367,8 @@ pub fn arrow_column_stats_bytes(
                 nulls += 1u64
                 continue
             }
-            let cell = format_arrow_cell(arr, ri, budget.max_cell_bytes)
+            // Evaluate exact statistics on untruncated values; truncate only serialized output.
+            let cell = format_arrow_cell(arr, ri, std.u64.MAX)
             if !has_any {
                 min_s = cell.clone()
                 max_s = cell.clone()
@@ -357,10 +376,10 @@ pub fn arrow_column_stats_bytes(
                 if compare_str_lex(cell, min_s) < 0i64 { min_s = cell.clone() }
                 if compare_str_lex(cell, max_s) > 0i64 { max_s = cell.clone() }
             }
-            if all_int {
-                let pi: Option<i64> = try std.num.parse_i64(cell)
-                match pi {
-                    .Some(v) => {
+            let pi: Option<i64> = try std.num.parse_i64(cell)
+            match pi {
+                .Some(v) => {
+                    if all_int {
                         if !has_any { min_i = v; max_i = v }
                         else {
                             if v < min_i { min_i = v }
@@ -368,7 +387,10 @@ pub fn arrow_column_stats_bytes(
                         }
                         sum_i.add_i64(v)
                     }
-                    .None => all_int = false,
+                }
+                .None => {
+                    all_int = false
+                    if is_pure_int_syntax(cell) { all_float = false }
                 }
             }
             if all_float {
@@ -391,15 +413,55 @@ pub fn arrow_column_stats_bytes(
     }
 
     if !has_any {
-        return ColumnStats { name: col_name.clone(), inferred_type: type_lbl, count, nulls, min_value: "", max_value: "", sum_value: .None }
+        return ColumnStats { name: col_name.clone(), inferred_type: type_lbl.clone(), count, nulls, min_value: "", max_value: "", sum_value: .None }
     }
     if all_int {
-        return ColumnStats { name: col_name.clone(), inferred_type: type_lbl, count, nulls, min_value: "${min_i}", max_value: "${max_i}", sum_value: .Some(i128_decimal_str(sum_i)) }
+        return ColumnStats { name: col_name.clone(), inferred_type: type_lbl.clone(), count, nulls, min_value: "${min_i}", max_value: "${max_i}", sum_value: .Some(i128_decimal_str(sum_i)) }
     }
     if all_float {
-        return ColumnStats { name: col_name.clone(), inferred_type: type_lbl, count, nulls, min_value: "${min_f}", max_value: "${max_f}", sum_value: .Some("${sum_f}") }
+        return ColumnStats { name: col_name.clone(), inferred_type: type_lbl.clone(), count, nulls, min_value: "${min_f}", max_value: "${max_f}", sum_value: .Some("${sum_f}") }
     }
-    ColumnStats { name: col_name.clone(), inferred_type: type_lbl, count, nulls, min_value: min_s, max_value: max_s, sum_value: .None }
+    ColumnStats {
+        name: col_name.clone(),
+        inferred_type: type_lbl.clone(),
+        count,
+        nulls,
+        min_value: truncate_utf8(min_s, max_cell_bytes),
+        max_value: truncate_utf8(max_s, max_cell_bytes),
+        sum_value: .None,
+    }
+}
+
+pub fn arrow_column_stats_bytes(
+    path: str,
+    bytes: [u8],
+    format: DatasetFormat,
+    col_name: str,
+    budget: SafetyBudget,
+    sip_key: std.crypto.SipKey,
+) -> ColumnStats fails { BloodTableError } {
+    let (schema, batches, _) = read_arrow_batches(path, bytes, format, budget)?
+    let col_map = build_arrow_col_map(schema, sip_key)
+    let col_idx = arrow_col_index(schema, col_map, col_name, path)?
+    let type_lbl = arrow_type_label(schema.fields[col_idx].data_type)
+    arrow_stats_from_batches(batches.view_of(), col_idx, col_name, type_lbl, budget.max_cell_bytes)
+}
+
+/// Computes stats for all columns decoding Arrow batches only once.
+pub fn arrow_all_column_stats_bytes(
+    path: str,
+    bytes: [u8],
+    format: DatasetFormat,
+    budget: SafetyBudget,
+) -> Vec<ColumnStats> fails { BloodTableError } {
+    let (schema, batches, _) = read_arrow_batches(path, bytes, format, budget)?
+    let out: Vec<ColumnStats> = []
+    for i in 0..schema.num_fields() {
+        let f = schema.fields[i]
+        let tl = arrow_type_label(f.data_type)
+        out.push(arrow_stats_from_batches(batches.view_of(), i, f.name, tl, budget.max_cell_bytes))
+    }
+    out
 }
 
 pub fn arrow_query_bytes(
@@ -439,19 +501,22 @@ pub fn arrow_query_bytes(
         for ri in 0..nr {
             let passes = true
             if pred_opt is .Some(p) && pred_idx is .Some(pi) {
-                let cell = format_arrow_cell(batch.column(pi), ri, budget.max_cell_bytes)
-                passes = eval_cell_predicate(cell, p.op, p.value)
+                let cell = format_arrow_cell(batch.column(pi), ri, std.u64.MAX)
+                passes = eval_cell_predicate(cell, p.op, p.value, p.quoted)
             }
             if !passes { continue }
             if sum_idx is .Some(si) {
-                let scell = format_arrow_cell(batch.column(si), ri, budget.max_cell_bytes)
+                let scell = format_arrow_cell(batch.column(si), ri, std.u64.MAX)
                 if !scell.is_empty() {
                     sum_has_any = true
-                    if sum_all_int {
-                        let pv: Option<i64> = try std.num.parse_i64(scell)
-                        match pv {
-                            .Some(v) => sum_i.add_i64(v),
-                            .None => sum_all_int = false,
+                    let pv: Option<i64> = try std.num.parse_i64(scell)
+                    match pv {
+                        .Some(v) => {
+                            if sum_all_int { sum_i.add_i64(v) }
+                        }
+                        .None => {
+                            sum_all_int = false
+                            if is_pure_int_syntax(scell) { sum_all_float = false }
                         }
                     }
                     if sum_all_float {
