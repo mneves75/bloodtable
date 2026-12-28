@@ -1,5 +1,5 @@
 namespace bloodtable
 
 pub fn main() -> u8 {
-    0
+    0u8
 }
