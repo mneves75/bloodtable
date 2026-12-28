@@ -62,19 +62,6 @@ priv fn resolve_csv_projection(
     (idxs, names)
 }
 
-pub fn CsvDataset.open_bytes(
-    path: str,
-    src: [u8],
-    format: DatasetFormat,
-    budget: SafetyBudget,
-    sip_key: std.crypto.SipKey,
-) -> CsvDataset fails { BloodTableError } {
-    let buf = std.bytes.Bytes.with_capacity(src.len())
-    buf.push_bytes(src)
-    let owned = std.bytes.Bytes.into_vec(move buf)
-    CsvDataset.from_owned(path, move owned, format, budget, sip_key, src.len(), 0i64)?
-}
-
 pub fn CsvDataset.from_owned(
     path: str,
     move data: Vec<u8>,
@@ -161,7 +148,7 @@ pub fn CsvDataset.info(ds: CsvDataset) -> DatasetInfo {
     }
 }
 
-priv fn csv_cursor_at_row(ds: CsvDataset, row_idx: u64) -> csv.Cursor {
+priv fn csv_cursor_at_row(ds: CsvDataset, row_idx: u64) -> csv.Cursor fails { BloodTableError } {
     let bucket = row_idx / CSV_INDEX_STRIDE
     let start_off = if bucket < ds.offsets.len() {
         ds.offsets[bucket]
@@ -177,7 +164,7 @@ priv fn csv_cursor_at_row(ds: CsvDataset, row_idx: u64) -> csv.Cursor {
     let rec = csv.OwnedRecord.new()
     let bytes = ds.data.view_of()
     for _ in 0..skip {
-        let nxt = cur.next_record(bytes, ds.opts, mut rec) catch { _ => .None }
+        let nxt = cur.next_record(bytes, ds.opts, mut rec) catch { e => fail bt_err(.Corrupt, "CSV seek failed: ${e}") }
         if nxt is .None {
             break
         }
@@ -204,7 +191,7 @@ pub fn CsvDataset.sample_rows(
             truncated: false,
         }
     }
-    let cur = csv_cursor_at_row(ds, offset)
+    let cur = csv_cursor_at_row(ds, offset)?
     let rec = csv.OwnedRecord.new()
     let bytes = ds.data.view_of()
     let fetched = 0u64
@@ -252,7 +239,8 @@ priv fn is_pure_int_syntax(s: str) -> bool {
 }
 
 priv fn parse_finite_f64(s: str) -> Option<f64> {
-    let f = std.num.parse_f64(s) catch { _ => return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(s)
+    let .Some(f) = parsed else { return .None }
     if std.f64.is_finite(f) { .Some(f) } else { .None }
 }
 
@@ -268,7 +256,7 @@ priv fn cmp_ordering_matches(ord: i64, op: QueryOp) -> bool {
 }
 
 priv fn compare_str_lex(a: str, b: str) -> i64 {
-    let ord = std.bytes.cmp(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+    let ord = std.bytes.cmp(a, b)
     match ord {
         .Less => -1i64,
         .Equal => 0i64,
@@ -316,146 +304,115 @@ pub fn eval_cell_predicate(cell: str, op: QueryOp, target: str, quoted: bool = f
     cmp_ordering_matches(compare_str_lex(cell, target), op)
 }
 
-/// Computes exact statistics for column by ordinal (safe for duplicate headers).
-pub fn CsvDataset.column_stats_at(ds: CsvDataset, col_idx: u64, col_name: str) -> ColumnStats fails { BloodTableError } {
-    if col_idx >= ds.columns.len() {
-        fail bt_err(.InvalidQuery, "column ordinal ${col_idx} out of range in '${ds.path}'")
+/// Keep lexical extrema even during numeric inference. A late text field can change the type.
+priv struct CsvStats {
+    nulls: u64 = 0u64
+    seen: bool = false
+    all_int: bool = true
+    numeric: bool = true
+    min_i: i64 = 0i64
+    max_i: i64 = 0i64
+    sum_i: parquet.I128
+    min_f: f64 = 0.0
+    max_f: f64 = 0.0
+    sum_f: f64 = 0.0
+    min_s: str = ""
+    max_s: str = ""
+}
+
+priv fn CsvStats.add(mut s: CsvStats, raw: [u8]) {
+    if raw.len() == 0u64 {
+        s.nulls += 1u64
+        return
     }
-    let cur = csv.Cursor.new(ds.data_start, 1u64)
-    let rec = csv.OwnedRecord.new()
-    let bytes = ds.data.view_of()
-
-    let count = 0u64
-    let nulls = 0u64
-    let all_int = true
-    let all_float = true
-    let has_any = false
-    let min_i = 0i64
-    let max_i = 0i64
-    let sum_i = parquet.I128.zero()
-    let min_f = 0.0
-    let max_f = 0.0
-    let sum_f = 0.0
-    let min_s = ""
-    let max_s = ""
-
-    while true {
-        let nxt = cur.next_record(bytes, ds.opts, mut rec) catch {
-            e => fail bt_err(.Corrupt, "CSV stats scan error in '${ds.path}': ${e}")
+    let parsed: Option<i64> = try std.num.parse_i64_bytes(raw)
+    let value = 0.0
+    if parsed is .Some(v) {
+        // Valid decimal digits compare directly. Only retained extrema need to own bytes.
+        if !s.seen || std.bytes.cmp(raw, s.min_s) is .Less { s.min_s = bytes_to_lossy_str(raw) }
+        if !s.seen || std.bytes.cmp(raw, s.max_s) is .Greater { s.max_s = bytes_to_lossy_str(raw) }
+        if s.all_int {
+            if !s.seen || v < s.min_i { s.min_i = v }
+            if !s.seen || v > s.max_i { s.max_i = v }
+            s.sum_i.add_i64(v)
         }
-        if nxt is .None {
-            break
-        }
-        count += 1u64
-        if col_idx >= rec.len() {
-            nulls += 1u64
-            continue
-        }
-        let raw_cell = bytes_to_lossy_str(rec.field(col_idx))
-        if raw_cell.is_empty() {
-            nulls += 1u64
-            continue
-        }
-        if !has_any {
-            min_s = raw_cell.clone()
-            max_s = raw_cell.clone()
+        value = v.to_f64()
+    } else {
+        let text = bytes_to_lossy_str(raw)
+        if !s.seen || std.bytes.cmp(text, s.min_s) is .Less { s.min_s = text.clone() }
+        if !s.seen || std.bytes.cmp(text, s.max_s) is .Greater { s.max_s = text.clone() }
+        s.all_int = false
+        // An out-of-range integer must never silently round into a float.
+        if s.numeric && !is_pure_int_syntax(text) {
+            match parse_finite_f64(text) {
+                .Some(v) => value = v,
+                .None => s.numeric = false,
+            }
         } else {
-            if compare_str_lex(raw_cell, min_s) < 0i64 { min_s = raw_cell.clone() }
-            if compare_str_lex(raw_cell, max_s) > 0i64 { max_s = raw_cell.clone() }
+            s.numeric = false
         }
-        let pi: Option<i64> = try std.num.parse_i64(raw_cell)
-        match pi {
-            .Some(v) => {
-                if all_int {
-                    if !has_any {
-                        min_i = v
-                        max_i = v
-                    } else {
-                        if v < min_i { min_i = v }
-                        if v > max_i { max_i = v }
-                    }
-                    sum_i.add_i64(v)
-                }
-            }
-            .None => {
-                all_int = false
-                // Order-independent check: never silently round >64-bit integers to f64.
-                if is_pure_int_syntax(raw_cell) {
-                    all_float = false
-                }
-            }
-        }
-        if all_float {
-            match parse_finite_f64(raw_cell) {
-                .Some(fv) => {
-                    if !has_any {
-                        min_f = fv
-                        max_f = fv
-                    } else {
-                        if fv < min_f { min_f = fv }
-                        if fv > max_f { max_f = fv }
-                    }
-                    sum_f += fv
-                    if !std.f64.is_finite(sum_f) {
-                        all_float = false
-                    }
-                }
-                .None => {
-                    all_float = false
-                }
-            }
-        }
-        has_any = true
     }
+    if s.numeric {
+        if !s.seen || value < s.min_f { s.min_f = value }
+        if !s.seen || value > s.max_f { s.max_f = value }
+        s.sum_f += value
+        s.numeric = std.f64.is_finite(s.sum_f)
+    }
+    s.seen = true
+}
 
-    if !has_any {
-        return ColumnStats {
-            name: col_name.clone(),
-            inferred_type: "null",
-            count,
-            nulls,
-            min_value: "",
-            max_value: "",
-            sum_value: .None,
-        }
-    }
-    if all_int {
-        return ColumnStats {
-            name: col_name.clone(),
-            inferred_type: "int64",
-            count,
-            nulls,
-            min_value: "${min_i}",
-            max_value: "${max_i}",
-            sum_value: .Some(i128_decimal_str(sum_i)),
-        }
-    }
-    if all_float {
-        return ColumnStats {
-            name: col_name.clone(),
-            inferred_type: "float64",
-            count,
-            nulls,
-            min_value: "${min_f}",
-            max_value: "${max_f}",
-            sum_value: .Some("${sum_f}"),
-        }
+priv fn CsvStats.finish(s: CsvStats, name: str, count: u64, cap: u64) -> ColumnStats {
+    let (kind, lo, hi, sum): (str, str, str, Option<str>) = if !s.seen {
+        ("null", "", "", .None)
+    } else if s.all_int {
+        ("int64", "${s.min_i}", "${s.max_i}", .Some(i128_decimal_str(s.sum_i)))
+    } else if s.numeric {
+        ("float64", "${s.min_f}", "${s.max_f}", .Some("${s.sum_f}"))
+    } else {
+        ("text", truncate_utf8(s.min_s, cap), truncate_utf8(s.max_s, cap), .None)
     }
     ColumnStats {
-        name: col_name.clone(),
-        inferred_type: "text",
-        count,
-        nulls,
-        min_value: truncate_utf8(min_s, ds.budget.max_cell_bytes),
-        max_value: truncate_utf8(max_s, ds.budget.max_cell_bytes),
-        sum_value: .None,
+        name: name.clone(), inferred_type: kind, count, nulls: s.nulls,
+        min_value: lo, max_value: hi, sum_value: sum,
     }
 }
 
-/// Full-column exact statistics scan by column name (no sampled type guess; downgrades cleanly to `text`).
+/// Scan [start, end) in one pass. Keep separate accumulators for duplicate names.
+pub fn CsvDataset.stats_range(ds: CsvDataset, start: u64, end: u64) -> Vec<ColumnStats> fails { BloodTableError } {
+    if start > end || end > ds.columns.len() {
+        fail bt_err(.InvalidQuery, "CSV column range out of bounds")
+    }
+    let states: Vec<CsvStats> = []
+    for _ in start..end { states.push(CsvStats { sum_i: parquet.I128.zero() }) }
+    let cur = csv.Cursor.new(ds.data_start, 1u64)
+    let rec = csv.OwnedRecord.new()
+    let bytes = ds.data.view_of()
+    let count = 0u64
+    loop {
+        let nxt = cur.next_record(bytes, ds.opts, mut rec) catch {
+            e => fail bt_err(.Corrupt, "CSV stats scan error in '${ds.path}': ${e}")
+        }
+        if nxt is .None { break }
+        count += 1u64
+        for i in start..end {
+            if i < rec.len() {
+                states[i - start].add(rec.field(i))
+            } else {
+                states[i - start].nulls += 1u64
+            }
+        }
+    }
+    let out: Vec<ColumnStats> = []
+    for i in start..end {
+        out.push(states[i - start].finish(ds.columns[i].name, count, ds.budget.max_cell_bytes))
+    }
+    out
+}
+
 pub fn CsvDataset.column_stats(ds: CsvDataset, col_name: str) -> ColumnStats fails { BloodTableError } {
-    let col_idx = csv_col_index(ds, col_name)?
-    ds.column_stats_at(col_idx, col_name)?
+    let i = csv_col_index(ds, col_name)?
+    let stats = ds.stats_range(i, i + 1u64)?
+    stats.pop() catch { _ => fail bt_err(.Corrupt, "missing CSV statistics") }
 }
 
 pub fn CsvDataset.query(

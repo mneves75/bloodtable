@@ -101,13 +101,16 @@ priv fn consume_stmt_end(move end: bsqlite.StatementEnd) {
     }
 }
 
-priv fn stmt_col_str(st: bsqlite.Statement, ci: u32, is_type: bool) -> str {
-    let empty: [u8] = []
+priv fn stmt_col_str(st: bsqlite.Statement, ci: u32, is_type: bool) -> str fails { BloodTableError } {
     if is_type {
-        let raw = st.column_decltype(ci) catch { _ => empty }
+        let raw = st.column_decltype(ci) catch {
+            e => fail bt_err(.Corrupt, "failed reading SQLite column type for index ${ci}: ${e}")
+        }
         std.text.from_utf8_lossy(raw)
     } else {
-        let raw = st.column_name(ci) catch { _ => empty }
+        let raw = st.column_name(ci) catch {
+            e => fail bt_err(.Corrupt, "failed reading SQLite column name for index ${ci}: ${e}")
+        }
         std.text.from_utf8_lossy(raw)
     }
 }
@@ -120,8 +123,18 @@ priv fn read_sqlite_columns(mut db: bsqlite.Database, table_name: str) -> Vec<Co
     let cols: Vec<ColumnInfo> = []
     let cc = st.column_count()
     for ci in 0..cc {
-        let cname = stmt_col_str(st, ci, false)
-        let dtype = stmt_col_str(st, ci, true)
+        let cname = stmt_col_str(st, ci, false) catch {
+            e => {
+                consume_stmt_end(bsqlite.Statement.cancel(move st, mut db))
+                fail e
+            }
+        }
+        let dtype = stmt_col_str(st, ci, true) catch {
+            e => {
+                consume_stmt_end(bsqlite.Statement.cancel(move st, mut db))
+                fail e
+            }
+        }
         let label = if dtype.is_empty() { "any" } else { dtype }
         let final_name = if cname.is_empty() { "col_${ci}" } else { cname }
         cols.push(ColumnInfo { name: final_name, type_label: label, nullable: true })
@@ -130,22 +143,24 @@ priv fn read_sqlite_columns(mut db: bsqlite.Database, table_name: str) -> Vec<Co
     cols
 }
 
-priv fn sqlite_count_rows(mut db: bsqlite.Database, table_name: str, deadline_ns: u64) -> Option<u64> needs { std.sys.Fs } {
+priv fn sqlite_count_rows(mut db: bsqlite.Database, table_name: str, deadline_ns: u64) -> Option<u64> needs { std.sys.Fs } fails { BloodTableError } {
     let qname = quote_sqlite_ident(table_name)
-    let st = db.prepare("SELECT COUNT(*) FROM ${qname}") catch { _ => return .None }
+    let st = db.prepare("SELECT COUNT(*) FROM ${qname}") catch {
+        e => fail bt_err(.Corrupt, "failed preparing COUNT(*) for '${table_name}': ${e}")
+    }
     let res: Option<u64> = .None
     if std.perf.now_ns() <= deadline_ns {
         let step_r = st.step(mut db) catch {
-            _ => {
+            e => {
                 consume_stmt_end(bsqlite.Statement.cancel(move st, mut db))
-                return .None
+                fail bt_err(.Corrupt, "SQL count execution failed for '${table_name}': ${e}")
             }
         }
         if step_r is .Row {
             let v = st.column(0u32) catch {
-                _ => {
+                e => {
                     consume_stmt_end(bsqlite.Statement.cancel(move st, mut db))
-                    return .None
+                    fail bt_err(.Corrupt, "SQL count column read failed for '${table_name}': ${e}")
                 }
             }
             if v.as_i64() is .Some(n) && n >= 0i64 {
@@ -180,7 +195,12 @@ priv fn step_sqlite_bounded(
     }
     let columns: Vec<str> = []
     for ci in 0..cc {
-        let cname = stmt_col_str(st, ci, false)
+        let cname = stmt_col_str(st, ci, false) catch {
+            e => {
+                consume_stmt_end(bsqlite.Statement.cancel(move st, mut db))
+                fail e
+            }
+        }
         columns.push(if cname.is_empty() { "col_${ci}" } else { cname })
     }
     let rows: Vec<Vec<str>> = []
@@ -276,7 +296,7 @@ pub fn sqlite_inspect(
     let columns = read_sqlite_columns(mut db, active)?
     let deadline_ns = std.perf.now_ns() + budget.max_sql_time_ms * 1_000_000u64
     let rc: Option<u64> = if active_kind == "table" {
-        sqlite_count_rows(mut db, active, deadline_ns)
+        sqlite_count_rows(mut db, active, deadline_ns)?
     } else {
         .None
     }
@@ -344,7 +364,7 @@ pub fn sqlite_sample_rows(
     let slice = step_sqlite_bounded(mut db, sql, active, 0u64, limit, budget)?
     let deadline_ns = std.perf.now_ns() + budget.max_sql_time_ms * 1_000_000u64
     let total: Option<u64> = if active_kind == "table" {
-        sqlite_count_rows(mut db, active, deadline_ns)
+        sqlite_count_rows(mut db, active, deadline_ns)?
     } else {
         .None
     }
@@ -359,17 +379,13 @@ pub fn sqlite_sample_rows(
     }
 }
 
-pub fn sqlite_column_stats(
-    resolved_path: str,
-    table_opt: Option<str>,
+priv fn sqlite_column_stats_on(
+    mut db: bsqlite.Database,
+    active: str,
+    cols: [ColumnInfo],
     col_name: str,
     budget: SafetyBudget,
-) -> ColumnStats needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
-    let (db, _) = open_sqlite_readonly(resolved_path, budget)?
-    defer bsqlite.Database.close(move db)
-    let tables = list_sqlite_targets(mut db)?
-    let (active, _) = resolve_sqlite_table(tables.view_of(), table_opt, resolved_path)?
-    let cols = read_sqlite_columns(mut db, active)?
+) -> ColumnStats needs { std.sys.Fs } fails { BloodTableError } {
     let col_type = ""
     let found = false
     for c in cols {
@@ -390,8 +406,12 @@ pub fn sqlite_column_stats(
         return ColumnStats { name: col_name.clone(), inferred_type: col_type, count: 0u64, nulls: 0u64, min_value: "", max_value: "", sum_value: .None }
     }
     let r = slice.rows[0]
-    let count = std.num.parse_u64(r[0]) catch { _ => 0u64 }
-    let nulls = std.num.parse_u64(r[1]) catch { _ => 0u64 }
+    let count = std.num.parse_u64(r[0]) catch {
+        _ => fail bt_err(.Corrupt, "invalid SQLite stats count '${r[0]}' for column '${col_name}'")
+    }
+    let nulls = std.num.parse_u64(r[1]) catch {
+        _ => fail bt_err(.Corrupt, "invalid SQLite stats null count '${r[1]}' for column '${col_name}'")
+    }
     let sum_opt: Option<str> = if r[4].is_empty() { .None } else { .Some(r[4].clone()) }
     ColumnStats {
         name: col_name.clone(),
@@ -402,6 +422,37 @@ pub fn sqlite_column_stats(
         max_value: r[3].clone(),
         sum_value: sum_opt,
     }
+}
+
+pub fn sqlite_column_stats(
+    resolved_path: str,
+    table_opt: Option<str>,
+    col_name: str,
+    budget: SafetyBudget,
+) -> ColumnStats needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let (db, _) = open_sqlite_readonly(resolved_path, budget)?
+    defer bsqlite.Database.close(move db)
+    let tables = list_sqlite_targets(mut db)?
+    let (active, _) = resolve_sqlite_table(tables.view_of(), table_opt, resolved_path)?
+    let cols = read_sqlite_columns(mut db, active)?
+    sqlite_column_stats_on(mut db, active, cols.view_of(), col_name, budget)?
+}
+
+pub fn sqlite_all_column_stats(
+    resolved_path: str,
+    table_opt: Option<str>,
+    budget: SafetyBudget,
+) -> Vec<ColumnStats> needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let (db, _) = open_sqlite_readonly(resolved_path, budget)?
+    defer bsqlite.Database.close(move db)
+    let tables = list_sqlite_targets(mut db)?
+    let (active, _) = resolve_sqlite_table(tables.view_of(), table_opt, resolved_path)?
+    let cols = read_sqlite_columns(mut db, active)?
+    let out: Vec<ColumnStats> = []
+    for c in cols {
+        out.push(sqlite_column_stats_on(mut db, active, cols.view_of(), c.name, budget)?)
+    }
+    out
 }
 
 priv fn sqlite_op_sql(op: QueryOp) -> str {
@@ -501,7 +552,12 @@ pub fn sqlite_query(
     }
     let col_names: Vec<str> = []
     for ci in 0..cc {
-        let cn = stmt_col_str(st, ci, false)
+        let cn = stmt_col_str(st, ci, false) catch {
+            e => {
+                consume_stmt_end(bsqlite.Statement.cancel(move st, mut db))
+                fail e
+            }
+        }
         col_names.push(if cn.is_empty() { "col_${ci}" } else { cn })
     }
     let rows: Vec<Vec<str>> = []

@@ -1,5 +1,18 @@
 namespace bloodtable
 
+pub fn CsvDataset.open_bytes(
+    path: str,
+    src: [u8],
+    format: DatasetFormat,
+    budget: SafetyBudget,
+    sip_key: std.crypto.SipKey,
+) -> CsvDataset fails { BloodTableError } {
+    let buf = std.bytes.Bytes.with_capacity(src.len())
+    buf.push_bytes(src)
+    let owned = std.bytes.Bytes.into_vec(move buf)
+    CsvDataset.from_owned(path, move owned, format, budget, sip_key, src.len(), 0i64)?
+}
+
 test "csv sparse index handles quoted embedded newlines and bounded paging" {
     let body = "id,name,note\n1,alice,\"line1\nline2\"\n2,bob,plain\n3,carol,\"has, comma\"\n"
     let bytes = std.bytes.of_str(body)

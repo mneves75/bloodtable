@@ -60,35 +60,50 @@ pub fn RootScope.check_path(
     fail bt_err(.Security, "path denied or not accessible within allowed --root scope")
 }
 
-/// Checks file existence/size via `lstat`, then reads with `O_NOFOLLOW` and `SafetyBudget` cap.
+/// Validate the same open descriptor used for allocation, reading and cache identity.
+pub fn checked_stat(fd: std.os.Fd, budget: SafetyBudget) -> std.sys.Stat needs { std.sys.Fs } fails { BloodTableError } {
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        e => fail bt_err(.Io, "cannot inspect open file: ${e}")
+    }
+    if !(st.kind is .File) {
+        fail bt_err(.Security, "expected a regular file")
+    }
+    if st.len > budget.max_file_bytes || st.len > budget.hard_max_file_bytes {
+        fail bt_err(.Budget, "file size ${st.len} B exceeds max_file_bytes (${budget.max_file_bytes} B)")
+    }
+    st
+}
+
+/// Bound the allocation to the observed length. Reject short reads, growth and concurrent edits.
+pub fn read_snapshot(
+    fd: std.os.Fd,
+    before: std.sys.Stat,
+    budget: SafetyBudget,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { BloodTableError } {
+    let buf = std.bytes.Bytes.with_capacity(before.len)
+    let n = std.sys.Fs.read_at(fd, 0u64, before.len, mut buf) catch {
+        e => fail bt_err(.Io, "file read failed: ${e}")
+    }
+    let probe = std.bytes.Bytes.with_capacity(1u64)
+    let extra = std.sys.Fs.read_at(fd, n, 1u64, mut probe) catch {
+        e => fail bt_err(.Io, "file length check failed: ${e}")
+    }
+    if n != before.len || extra != 0u64 || checked_stat(fd, budget)? != before {
+        fail bt_err(.Io, "file changed while reading")
+    }
+    buf
+}
+
 pub fn read_file_bounded_nofollow(
     resolved_path: str,
     budget: SafetyBudget,
 ) -> std.bytes.Bytes needs { std.sys.Fs } fails { BloodTableError } {
-    let st = std.sys.Fs.lstat(resolved_path) catch {
-        std.sys.IoError { kind, path } => match kind {
-            .NotFound => fail bt_err(.NotFound, "file not found: ${path}"),
-            _ => fail bt_err(.Io, "cannot stat '${path}': ${kind}"),
-        }
+    let fd = std.sys.Fs.open(resolved_path, .ReadNonBlockNoFollow) catch {
+        e => fail bt_err(.Io, "cannot open '${resolved_path}': ${e}")
     }
-    match st.kind {
-        .File => ()
-        .Symlink => fail bt_err(.Security, "refusing symlink at final path component: ${resolved_path}")
-        .Dir => fail bt_err(.InvalidArgs, "expected a regular file, got directory: ${resolved_path}")
-        .Other => fail bt_err(.Security, "refusing non-regular file (FIFO/device/socket): ${resolved_path}")
-    }
-    if st.len > budget.max_file_bytes {
-        let limit_mb = budget.max_file_bytes / (1024u64 * 1024u64)
-        let size_mb = st.len / (1024u64 * 1024u64)
-        fail bt_err(.Budget, "file size ${size_mb} MiB exceeds max_file_bytes limit (${limit_mb} MiB); raise with --max-file-mb up to 512")
-    }
-    std.sys.Fs.read_regular_bounded_nofollow(resolved_path, budget.max_file_bytes) catch {
-        std.sys.IoError { kind, path } => match kind {
-            .NotFound => fail bt_err(.NotFound, "file not found: ${path}"),
-            .Invalid => fail bt_err(.Budget, "file exceeded max_file_bytes or is not regular: ${path}"),
-            _ => fail bt_err(.Io, "failed reading '${path}': ${kind}"),
-        }
-    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = checked_stat(fd, budget)?
+    read_snapshot(fd, st, budget)?
 }
 
 /// Checks a SQLite file and any existing `-wal`, `-shm`, `-journal` sidecars are regular non-symlinks

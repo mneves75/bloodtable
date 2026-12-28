@@ -1,12 +1,13 @@
 namespace bloodtable
 
-/// 1-slot cached CSV/TSV index keyed by `(resolved_path, len, modified_ns)` for MCP reuse.
+/// Cache one indexed snapshot. Only reuse it when the opened file has a reliable identity.
 pub struct CsvCache {
-    pub entry: Option<CsvDataset>
+    pub entry: Option<CsvDataset> = .None
+    pub stamp: Option<std.sys.Stat> = .None
 }
 
 pub fn CsvCache.new() -> CsvCache {
-    CsvCache { entry: .None }
+    CsvCache {}
 }
 
 priv fn csv_cache_ensure(
@@ -15,24 +16,27 @@ priv fn csv_cache_ensure(
     budget: SafetyBudget,
     mut cache: CsvCache,
 ) -> () needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
-    let st = std.sys.Fs.lstat(resolved) catch {
-        std.sys.IoError { kind, path } => match kind {
-            .NotFound => fail bt_err(.NotFound, "file not found: ${path}"),
-            _ => fail bt_err(.Io, "cannot stat '${path}': ${kind}"),
-        }
+    let fd = std.sys.Fs.open(resolved, .ReadNonBlockNoFollow) catch {
+        e => fail bt_err(.Io, "cannot open '${resolved}': ${e}")
     }
-    if !(st.kind is .File) {
-        fail bt_err(.Security, "refusing symlink or non-regular file: ${resolved}")
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = checked_stat(fd, budget)?
+    if cache.entry is .Some(hit) && cache.stamp == .Some(st) {
+        if hit.path == resolved && hit.format == fmt && hit.budget == budget { return }
     }
-    if cache.entry is .Some(hit) {
-        if hit.path == resolved && hit.file_len == st.len && hit.modified_ns == st.modified.ns && hit.format == fmt {
-            return
-        }
-    }
-    let raw = read_file_bounded_nofollow(resolved, budget)?
+    // Release the old allocation before loading another file, including on a failed reload.
+    cache.entry = .None
+    cache.stamp = .None
+    let raw = read_snapshot(fd, st, budget)?
     let data = std.bytes.Bytes.into_vec(move raw)
     let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
     let ds = CsvDataset.from_owned(resolved, move data, fmt, budget, key, st.len, st.modified.ns)?
+    if checked_stat(fd, budget)? != st {
+        fail bt_err(.Io, "file changed while indexing")
+    }
+    if st.file_id() is .Some(_) && st.changed.ns != 0i64 {
+        cache.stamp = .Some(st)
+    }
     cache.entry = .Some(move ds)
 }
 
@@ -130,33 +134,19 @@ pub fn engine_column_stats_cached(
     match fmt {
         .Csv | .Tsv => {
             csv_cache_ensure(resolved, fmt, budget, mut cache)?
-            let out: Vec<ColumnStats> = []
-            match cache.entry {
-                .Some(ds) => {
-                    match col_opt {
-                        .Some(cn) => out.push(ds.column_stats(cn)?),
-                        .None => {
-                            // Scan by column ordinal so duplicate headers keep distinct stats.
-                            for ci in 0..ds.columns.len() {
-                                out.push(ds.column_stats_at(ci, ds.columns[ci].name)?)
-                            }
-                        }
-                    }
-                }
+            let out: Vec<ColumnStats> = match cache.entry {
+                .Some(ds) => match col_opt {
+                    .Some(cn) => [ds.column_stats(cn)?],
+                    .None => ds.stats_range(0u64, ds.columns.len())?,
+                },
                 .None => fail bt_err(.Io, "cache error"),
             }
             (fmt, out)
         }
         .Sqlite => {
-            let info = sqlite_inspect(resolved, table_opt, budget)?
-            let out: Vec<ColumnStats> = []
-            match col_opt {
-                .Some(cn) => out.push(sqlite_column_stats(resolved, .Some(info.table_name.clone()), cn, budget)?),
-                .None => {
-                    for c in info.columns {
-                        out.push(sqlite_column_stats(resolved, .Some(info.table_name.clone()), c.name, budget)?)
-                    }
-                }
+            let out: Vec<ColumnStats> = match col_opt {
+                .Some(cn) => [sqlite_column_stats(resolved, table_opt, cn, budget)?],
+                .None => sqlite_all_column_stats(resolved, table_opt, budget)?,
             }
             (fmt, out)
         }
