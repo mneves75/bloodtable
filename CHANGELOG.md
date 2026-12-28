@@ -2,6 +2,15 @@
 
 All notable changes to BloodTable are documented in this file.
 
+## [0.2.0] - 2026-12-28
+
+- CLI options now fail explicitly on commands that cannot honor them. SQL is exclusive with structured query options in both CLI and MCP.
+- CSV and TSV use one scan for column statistics, bounded reads sized to the open file, indexed unfiltered queries and stronger cache invalidation across rewrites.
+- Arrow IPC files and streams release decoded batches as they advance. UInt64 predicates, extrema and wide sums preserve the full unsigned range.
+- SQLite groups aggregate expressions, shares one bounded statement reader and preserves metadata and count errors.
+- The native grid loads pages beyond row 1,000, applies filters across the dataset, adapts column widths and computes stats on demand. Flat Parquet supports filtered integer sums in the viewer.
+- The benchmark rejects empty datasets and counts populated draws. Consumer regression checks and bounded TLA+ models accompany the release.
+
 ## [0.1.0] - 2026-12-28
 
 Initial public release of BloodTable, built with Blood `0.0.25` (`store vintage #e480e909`).

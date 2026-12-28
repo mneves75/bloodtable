@@ -15,13 +15,18 @@ BloodTable is a cross-platform (macOS + Linux) local data engine, CLI, MCP stdio
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood check
-blood lint
-blood test
-blood build --release bloodtable.main -o out/bloodtable
+blood check --frozen
+blood lint --frozen
+agent-test-lock --lane blood -- blood test --frozen --engine native
+blood build --release --frozen bloodtable.main -o out/bloodtable
+python3 scripts/verify.py out/bloodtable
+# Optional test dependency for IPC and SQLite cross-checks
+python3 scripts/verify_formats.py out/bloodtable
 ```
 
-Local hardened-runtime check (owner handles final Developer ID signing/notarization):
+The format cross-check uses PyArrow 27. The core checks need only Python 3 and its standard library. Run the native checks without the lock wrapper where `agent-test-lock` is unavailable. Re-run the [bounded state checks](plans/recheck.md) when changing query modes, numeric domains, cache behavior, navigation or benchmark conditions. Replay the failing and passing cases against the real binary. Models alone cannot establish the behavior of Blood code.
+
+Local hardened-runtime check for a development build (release archives require Developer ID signing and notarization)
 
 ```sh
 codesign --force --options runtime --sign - out/bloodtable

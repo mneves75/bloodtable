@@ -4,6 +4,10 @@
 **Tier:** Feature — new behavior (`to-spec` → `to-tickets` → `implement`)  
 **Mode:** Autonomous (no interactive grill stop; all open decisions recorded below as explicit assumptions)
 
+## Implementation notes for 0.2.0
+
+The [inspection plan](../../../plans/README.md) extends acceptance to conflicting options, unsigned IPC boundaries, file replacement, deep paging, deferred statistics and meaningful benchmark draws. The original spike below describes 0.1.0. The current [measurements](../../../plans/results.md) and [model checks](../../../plans/recheck.md) identify their respective scopes.
+
 ## Autonomous Assumptions
 
 1. **Parquet v1 scope (evidence-based from Spike 1; owner sign-off item):** Blood `v0.0.25` `pkg/parquet` exposes only flat-schema metadata, exact `stats_column_slice`, `sum_column_slice`, and row-group-pruned `filter_sum_slice` (internal page/encoding decoders are `priv`, and nested schemas fail closed with `Error.UnsupportedSchema`). Therefore v1 ships **full table row browsing for CSV/TSV, SQLite, and Arrow IPC/Feather v2**, plus **Parquet flat schema/row-group inspection, exact column stats, integer sums, and predicate-pruned filter-sum**, returning a clear typed message in CLI/MCP/GUI that nested schemas and row-page browsing ship in v1.1.
