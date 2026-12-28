@@ -1,0 +1,175 @@
+namespace bloodtable
+
+pub const PARQUET_V1_LIMIT_NOTE: str = "Parquet v1 supports flat-schema metadata, exact column stats, integer sums, and predicate-pruned filter_sum; row-page browsing and nested schemas are planned for v1.1."
+
+priv fn parquet_read_meta(path: str, bytes: [u8]) -> parquet.FileMetaData fails { BloodTableError } {
+    parquet.read_metadata_slice(bytes) catch {
+        parquet.Error.UnsupportedSchema { msg } => {
+            fail bt_err(.Unsupported, "Parquet file '${path}': ${msg}. ${PARQUET_V1_LIMIT_NOTE}")
+        }
+        e => fail bt_err(.Corrupt, "Parquet metadata error in '${path}': ${e}")
+    }
+}
+
+pub fn parquet_inspect_bytes(path: str, bytes: [u8]) -> DatasetInfo fails { BloodTableError } {
+    let meta = parquet_read_meta(path, bytes)?
+    let cols: Vec<ColumnInfo> = []
+    for lf in meta.leaves {
+        let nullable = !(lf.repetition is .Required)
+        cols.push(ColumnInfo {
+            name: lf.name.clone(),
+            type_label: parquet.PhysicalType.label(lf.phys_type),
+            nullable,
+        })
+    }
+    let nr: Option<u64> = if meta.num_rows >= 0i64 { .Some(meta.num_rows.to_u64()) } else { .None }
+    let tbls: Vec<TableSummary> = [TableSummary { name: "parquet", kind: "parquet_flat", row_count: nr }]
+    DatasetInfo {
+        path: path.clone(),
+        format: .Parquet,
+        byte_len: bytes.len(),
+        table_name: "parquet",
+        tables: tbls,
+        row_count: nr,
+        batch_count: 0u64,
+        row_group_count: meta.row_groups.len(),
+        columns: cols,
+        note: PARQUET_V1_LIMIT_NOTE,
+    }
+}
+
+pub fn parquet_column_stats_bytes(path: str, bytes: [u8], col_name: str) -> ColumnStats fails { BloodTableError } {
+    let meta = parquet_read_meta(path, bytes)?
+    let col_idx = parquet.find_column(meta, col_name) catch {
+        e => fail bt_err(.InvalidQuery, "Parquet column '${col_name}' error in '${path}': ${e}")
+    }
+    let lf = meta.leaves[col_idx]
+    let type_lbl = parquet.PhysicalType.label(lf.phys_type)
+    let st = parquet.stats_column_slice(bytes, meta, col_idx) catch {
+        e => fail bt_err(.Unsupported, "Parquet stats on '${col_name}' (${type_lbl}) unsupported in v1: ${e}. ${PARQUET_V1_LIMIT_NOTE}")
+    }
+    let min_v = ""
+    let max_v = ""
+    if st.has_int {
+        min_v = "${st.min_int}"
+        max_v = "${st.max_int}"
+    } else if st.has_uint {
+        min_v = "${st.min_uint}"
+        max_v = "${st.max_uint}"
+    } else if st.has_float {
+        min_v = "${st.min_float}"
+        max_v = "${st.max_float}"
+    } else if st.has_bytes {
+        min_v = std.text.from_utf8_lossy(st.min_bytes.view_of())
+        max_v = std.text.from_utf8_lossy(st.max_bytes.view_of())
+    }
+    let sum_opt: Option<str> = match lf.phys_type {
+        .Int32 | .Int64 => {
+            let sr: Option<parquet.SumResult> = try parquet.sum_column_slice(bytes, meta, col_idx)
+            match sr {
+                .Some(r) => .Some(i128_decimal_str(r.sum)),
+                .None => .None,
+            }
+        }
+        _ => .None,
+    }
+    ColumnStats {
+        name: col_name.clone(),
+        inferred_type: type_lbl,
+        count: st.count,
+        nulls: st.nulls,
+        min_value: min_v,
+        max_value: max_v,
+        sum_value: sum_opt,
+    }
+}
+
+priv fn parquet_cmp_op(op: QueryOp) -> parquet.CmpOp {
+    match op {
+        .Eq => .Eq,
+        .Ne => .Ne,
+        .Lt => .Lt,
+        .Le => .Le,
+        .Gt => .Gt,
+        .Ge => .Ge,
+    }
+}
+
+priv fn parquet_pred_value(lf: parquet.LeafColumn, raw: str) -> parquet.PredValue fails { BloodTableError } {
+    match lf.phys_type {
+        .Int32 | .Int64 => {
+            let v = std.num.parse_i64(raw) catch {
+                _ => fail bt_err(.InvalidQuery, "expected integer predicate value for column '${lf.name}', got '${raw}'")
+            }
+            .Int { v }
+        }
+        .Double => {
+            let v = std.num.parse_f64(raw) catch {
+                _ => fail bt_err(.InvalidQuery, "expected float predicate value for column '${lf.name}', got '${raw}'")
+            }
+            if !std.f64.is_finite(v) {
+                fail bt_err(.InvalidQuery, "non-finite float predicate value rejected for '${lf.name}'")
+            }
+            .Float { v }
+        }
+        .ByteArray => .Bytes { v: std.bytes.of_str(raw) },
+        _ => fail bt_err(.Unsupported, "Parquet predicate on ${parquet.PhysicalType.label(lf.phys_type)} column '${lf.name}' is unsupported in v1. ${PARQUET_V1_LIMIT_NOTE}"),
+    }
+}
+
+pub fn parquet_filter_sum_bytes(
+    path: str,
+    bytes: [u8],
+    pred_opt: Option<QueryPredicate>,
+    sum_col_opt: Option<str>,
+) -> QueryResult fails { BloodTableError } {
+    let meta = parquet_read_meta(path, bytes)?
+    let .Some(sum_col_name) = sum_col_opt else {
+        fail bt_err(.Unsupported, "Parquet query in v1 requires --sum <int_column> (filter_sum). ${PARQUET_V1_LIMIT_NOTE}")
+    }
+    let sum_idx = parquet.find_column(meta, sum_col_name) catch {
+        e => fail bt_err(.InvalidQuery, "Parquet sum column '${sum_col_name}' error in '${path}': ${e}")
+    }
+    let preds: Vec<parquet.Predicate> = []
+    if pred_opt is .Some(p) {
+        let p_idx = parquet.find_column(meta, p.column) catch {
+            e => fail bt_err(.InvalidQuery, "Parquet filter column '${p.column}' error in '${path}': ${e}")
+        }
+        let lf = meta.leaves[p_idx]
+        let pv = parquet_pred_value(lf, p.value)?
+        preds.push(parquet.Predicate {
+            col_index: p_idx,
+            op: parquet_cmp_op(p.op),
+            value: pv,
+        })
+    }
+    let sum_cols: Vec<u64> = [sum_idx]
+    let res = parquet.filter_sum_slice(bytes, meta, preds, sum_cols) catch {
+        e => fail bt_err(.Unsupported, "Parquet filter_sum failed: ${e}. ${PARQUET_V1_LIMIT_NOTE}")
+    }
+    let sum_str: Option<str> = if res.sums.len() > 0u64 && res.has_val.len() > 0u64 && res.has_val[0] {
+        .Some(i128_decimal_str(res.sums[0]))
+    } else {
+        .None
+    }
+    let cols: Vec<str> = ["matched_count", "sum(${sum_col_name})"]
+    let sum_cell = match sum_str { .Some(s) => s.clone(), .None => "" }
+    let rows: Vec<Vec<str>> = [["${res.count}", sum_cell]]
+    QueryResult {
+        format: .Parquet,
+        table_name: "parquet",
+        matched_count: res.count,
+        slice: RowSlice {
+            table_name: "parquet",
+            columns: cols,
+            rows,
+            offset: 0u64,
+            limit: 1u64,
+            total_rows: .Some(1u64),
+            truncated: false,
+        },
+        sum_column: .Some(sum_col_name.clone()),
+        sum_value: sum_str,
+        note: "row-group min/max pruned filter_sum (Parquet v1)",
+    }
+}

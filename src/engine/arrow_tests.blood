@@ -1,0 +1,55 @@
+namespace bloodtable
+
+test "quote_sqlite_ident escapes embedded double quotes" {
+    assert quote_sqlite_ident("sales") == "\"sales\""
+    assert quote_sqlite_ident("weird\"table") == "\"weird\"\"table\""
+    assert quote_sqlite_ident("a b") == "\"a b\""
+}
+
+test "arrow file and stream round-trip inspect sample stats and query" {
+    let f1 = arrow.Field.new("id", .Int64, false)
+    let f2 = arrow.Field.new("region", .Int32, false)
+    let f3 = arrow.Field.new("label", .Utf8, true)
+    let schema = arrow.Schema.new([f1, f2, f3])
+    let c_id = arrow.Array.from_i64s([10i64, 20i64, 30i64, 40i64])
+    let c_reg = arrow.Array.from_i32s([1i32, 2i32, 1i32, 3i32])
+    let c_lbl = arrow.Array.from_str_options([.Some("a"), .None, .Some("c"), .Some("d")])?
+    let batch = arrow.RecordBatch.new(schema.clone(), [c_id, c_reg, c_lbl])?
+
+    let file_bytes = arrow.write_file(schema, [batch.clone()])?
+    let stream_bytes = arrow.write_stream(schema, [batch])?
+    let budget = SafetyBudget.default()
+    let k = std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+
+    let info = arrow_inspect_bytes("t.feather", file_bytes.view_of(), .ArrowFile, budget)?
+    assert info.row_count == .Some(4u64)
+    assert info.batch_count == 1u64
+    assert info.columns.len() == 3u64
+
+    let sinfo = arrow_inspect_bytes("t.ipc", stream_bytes.view_of(), .ArrowStream, budget)?
+    assert sinfo.row_count == .Some(4u64)
+
+    let page = arrow_sample_rows_bytes("t.feather", file_bytes.view_of(), .ArrowFile, ["id", "label"], 1u64, 2u64, budget, k)?
+    assert page.rows.len() == 2u64
+    assert page.rows[0][0] == "20"
+    assert page.rows[0][1] == ""
+    assert page.rows[1][0] == "30"
+    assert page.rows[1][1] == "c"
+
+    let st = arrow_column_stats_bytes("t.feather", file_bytes.view_of(), .ArrowFile, "id", budget, k)?
+    assert st.count == 4u64
+    assert st.nulls == 0u64
+    assert st.min_value == "10"
+    assert st.max_value == "40"
+    assert st.sum_value == .Some("100")
+
+    let st_lbl = arrow_column_stats_bytes("t.feather", file_bytes.view_of(), .ArrowFile, "label", budget, k)?
+    assert st_lbl.nulls == 1u64
+
+    let qr = arrow_query_bytes("t.feather", file_bytes.view_of(), .ArrowFile, .Some(parse_predicate("region == 1")?), .Some("id"), [], 0u64, 10u64, budget, k)?
+    assert qr.matched_count == 2u64
+    assert qr.sum_value == .Some("40")
+
+    let bad = try arrow_inspect_bytes("bad.feather", b"ARROW1\0\0broken", .ArrowFile, budget)
+    assert bad is .Err(_)
+}

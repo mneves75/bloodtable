@@ -1,0 +1,505 @@
+namespace bloodtable
+
+priv fn arrow_read_opts(budget: SafetyBudget) -> arrow.IpcReadOptions {
+    arrow.IpcReadOptions {
+        max_message_bytes: budget.max_arrow_message_bytes,
+        max_decompressed_bytes: budget.max_arrow_decompressed_bytes,
+    }
+}
+
+priv fn arrow_type_label(dt: arrow.DataType) -> str {
+    match dt {
+        .Null => "null",
+        .Boolean => "bool",
+        .Int8 => "int8",
+        .Int16 => "int16",
+        .Int32 => "int32",
+        .Int64 => "int64",
+        .UInt8 => "uint8",
+        .UInt16 => "uint16",
+        .UInt32 => "uint32",
+        .UInt64 => "uint64",
+        .Float32 => "float32",
+        .Float64 => "float64",
+        .Utf8 => "utf8",
+        .LargeUtf8 => "large_utf8",
+        .Binary => "binary",
+        .LargeBinary => "large_binary",
+        .FixedSizeBinary { byte_width } => "fixed_binary(${byte_width})",
+        .Date32 => "date32",
+        .Date64 => "date64",
+        .Time32 { .. } => "time32",
+        .Time64 { .. } => "time64",
+        .Timestamp { .. } => "timestamp",
+        .Duration { .. } => "duration",
+        .Decimal128 { precision, scale } => "decimal128(${precision},${scale})",
+        .List { .. } => "list",
+        .LargeList { .. } => "large_list",
+        .FixedSizeList { list_size, .. } => "fixed_list(${list_size})",
+        .Struct { .. } => "struct",
+        .Dictionary { .. } => "dictionary",
+    }
+}
+
+priv fn arrow_columns_of(schema: arrow.Schema) -> Vec<ColumnInfo> {
+    let cols: Vec<ColumnInfo> = []
+    for i in 0..schema.num_fields() {
+        let f = schema.fields[i]
+        cols.push(ColumnInfo {
+            name: f.name.clone(),
+            type_label: arrow_type_label(f.data_type),
+            nullable: f.nullable,
+        })
+    }
+    cols
+}
+
+priv fn format_arrow_primitive(pa: arrow.PrimitiveArray, i: u64) -> str {
+    if !pa.is_valid(i) {
+        return ""
+    }
+    match pa.data_type() {
+        .Int8 => "${pa.i8_at(i)}",
+        .Int16 => "${pa.i16_at(i)}",
+        .Int32 => "${pa.i32_at(i)}",
+        .Int64 => "${pa.i64_at(i)}",
+        .UInt8 => "${pa.u8_at(i)}",
+        .UInt16 => "${pa.u16_at(i)}",
+        .UInt32 => "${pa.u32_at(i)}",
+        .UInt64 => "${pa.u64_at(i)}",
+        .Float32 => "${pa.f32_at(i)}",
+        .Float64 => "${pa.f64_at(i)}",
+        .Date32 => "date32:${pa.i32_at(i)}",
+        .Date64 => "date64:${pa.i64_at(i)}",
+        .Time32 { .. } => "${pa.i32_at(i)}",
+        .Time64 { .. } => "${pa.i64_at(i)}",
+        .Timestamp { .. } => "${pa.i64_at(i)}",
+        .Duration { .. } => "${pa.i64_at(i)}",
+        .Decimal128 { .. } => {
+            let (lo, hi) = pa.decimal128_at(i)
+            let v = parquet.I128 { lo, hi }
+            i128_decimal_str(v)
+        }
+        _ => "?",
+    }
+}
+
+priv fn format_arrow_cell(arr: arrow.Array, i: u64, max_bytes: u64) -> str {
+    if i >= arr.len() || arr.is_null(i) {
+        return ""
+    }
+    match arr {
+        .Null(_) => "",
+        .Boolean(ba) => if ba.value(i) { "true" } else { "false" },
+        .Primitive(pa) => truncate_utf8(format_arrow_primitive(pa, i), max_bytes),
+        .Binary(ba) => {
+            let raw = ba.bytes_at(i)
+            if ba.is_utf8() {
+                truncate_utf8(std.text.from_utf8_lossy(raw), max_bytes)
+            } else {
+                "<bin ${raw.len()}B>"
+            }
+        }
+        .FixedSizeBinary(fa) => "<bin ${fa.bytes_at(i).len()}B>",
+        .List(la) => {
+            let (s, e) = la.value_range(i)
+            "[list len=${e - s}]"
+        }
+        .FixedSizeList(_) => "[fixed_list]",
+        .Struct(_) => "{struct}",
+        .Dictionary(da) => {
+            let k = da.key_index(i)
+            format_arrow_cell(da.values(), k, max_bytes)
+        }
+    }
+}
+
+priv fn arrow_col_index(schema: arrow.Schema, col_map: std.SecureMap<str, u64>, name: str, path: str) -> u64 fails { BloodTableError } {
+    let _ = schema
+    match col_map.get_cloned_str(name) {
+        .Some(i) => i,
+        .None => fail bt_err(.InvalidQuery, "unknown column '${name}' in '${path}'"),
+    }
+}
+
+priv fn build_arrow_col_map(schema: arrow.Schema, sip_key: std.crypto.SipKey) -> std.SecureMap<str, u64> {
+    let m: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    for i in 0..schema.num_fields() {
+        let nm = schema.fields[i].name.clone()
+        if !m.contains_str(nm) {
+            m.insert(nm, i)
+        }
+    }
+    m
+}
+
+priv fn resolve_arrow_proj(
+    schema: arrow.Schema,
+    col_map: std.SecureMap<str, u64>,
+    requested: [str],
+    path: str,
+) -> (Vec<u64>, Vec<str>) fails { BloodTableError } {
+    let idxs: Vec<u64> = []
+    let names: Vec<str> = []
+    if requested.len() == 0u64 {
+        for i in 0..schema.num_fields() {
+            idxs.push(i)
+            names.push(schema.fields[i].name.clone())
+        }
+        return (idxs, names)
+    }
+    for name in requested {
+        let idx = arrow_col_index(schema, col_map, name, path)?
+        idxs.push(idx)
+        names.push(schema.fields[idx].name.clone())
+    }
+    (idxs, names)
+}
+
+priv fn clone_arrow_schema(s: arrow.Schema) -> arrow.Schema {
+    let fields: Vec<arrow.Field> = []
+    for i in 0..s.num_fields() {
+        fields.push(s.fields[i].clone())
+    }
+    arrow.Schema.new(fields)
+}
+
+priv fn read_arrow_batches(
+    path: str,
+    bytes: [u8],
+    format: DatasetFormat,
+    budget: SafetyBudget,
+) -> (arrow.Schema, Vec<arrow.RecordBatch>, u64) fails { BloodTableError } {
+    let opts = arrow_read_opts(budget)
+    let batches: Vec<arrow.RecordBatch> = []
+    let total_rows = 0u64
+    match format {
+        .ArrowFile => {
+            let fr = arrow.FileReader.with_options(bytes, opts) catch {
+                e => fail bt_err(.Corrupt, "Arrow IPC file error in '${path}': ${e}")
+            }
+            let schema = clone_arrow_schema(fr.schema())
+            let nb = fr.num_batches()
+            for bi in 0..nb {
+                let b = fr.read_batch(bytes, bi) catch {
+                    e => fail bt_err(.Corrupt, "Arrow batch ${bi} decode error in '${path}': ${e}")
+                }
+                total_rows += b.num_rows()
+                batches.push(b)
+            }
+            (schema, batches, total_rows)
+        }
+        .ArrowStream => {
+            let sr = arrow.StreamReader.with_options(bytes, opts) catch {
+                e => fail bt_err(.Corrupt, "Arrow IPC stream error in '${path}': ${e}")
+            }
+            let schema = clone_arrow_schema(sr.schema())
+            while true {
+                let nb = sr.next_batch(bytes) catch {
+                    e => fail bt_err(.Corrupt, "Arrow stream batch decode error in '${path}': ${e}")
+                }
+                let .Some(b) = nb else { break }
+                total_rows += b.num_rows()
+                batches.push(b)
+            }
+            (schema, batches, total_rows)
+        }
+        _ => fail bt_err(.InvalidArgs, "not an Arrow IPC format"),
+    }
+}
+
+pub fn arrow_inspect_bytes(
+    path: str,
+    bytes: [u8],
+    format: DatasetFormat,
+    budget: SafetyBudget,
+) -> DatasetInfo fails { BloodTableError } {
+    let (schema, batches, total_rows) = read_arrow_batches(path, bytes, format, budget)?
+    let cols = arrow_columns_of(schema)
+    let tbls: Vec<TableSummary> = [TableSummary { name: "data", kind: "table", row_count: .Some(total_rows) }]
+    DatasetInfo {
+        path: path.clone(),
+        format,
+        byte_len: bytes.len(),
+        table_name: "data",
+        tables: tbls,
+        row_count: .Some(total_rows),
+        batch_count: batches.len(),
+        row_group_count: 0u64,
+        columns: cols,
+        note: "",
+    }
+}
+
+pub fn arrow_sample_rows_bytes(
+    path: str,
+    bytes: [u8],
+    format: DatasetFormat,
+    requested_cols: [str],
+    offset: u64,
+    limit: u64,
+    budget: SafetyBudget,
+    sip_key: std.crypto.SipKey,
+) -> RowSlice fails { BloodTableError } {
+    let opts = arrow_read_opts(budget)
+    let rows: Vec<Vec<str>> = []
+    if format is .ArrowFile {
+        let fr = arrow.FileReader.with_options(bytes, opts) catch {
+            e => fail bt_err(.Corrupt, "Arrow IPC file error in '${path}': ${e}")
+        }
+        let schema = fr.schema().clone()
+        let col_map = build_arrow_col_map(schema, sip_key)
+        let (proj_idxs, proj_names) = resolve_arrow_proj(schema, col_map, requested_cols, path)?
+        let nb = fr.num_batches()
+        let cursor_row = 0u64
+        for bi in 0..nb {
+            let batch = fr.read_batch(bytes, bi) catch {
+                e => fail bt_err(.Corrupt, "Arrow batch ${bi} decode error in '${path}': ${e}")
+            }
+            let nr = batch.num_rows()
+            let batch_end = cursor_row + nr
+            if rows.len() < limit && batch_end > offset {
+                let start = if offset > cursor_row { offset - cursor_row } else { 0u64 }
+                for ri in start..nr {
+                    if rows.len() >= limit { break }
+                    let row: Vec<str> = []
+                    for ci in proj_idxs {
+                        row.push(format_arrow_cell(batch.column(ci), ri, budget.max_cell_bytes))
+                    }
+                    rows.push(row)
+                }
+            }
+            cursor_row = batch_end
+        }
+        let truncated = offset + rows.len() < cursor_row
+        return RowSlice {
+            table_name: "data",
+            columns: proj_names,
+            rows,
+            offset,
+            limit,
+            total_rows: .Some(cursor_row),
+            truncated,
+        }
+    }
+
+    let (schema, batches, total_rows) = read_arrow_batches(path, bytes, format, budget)?
+    let col_map = build_arrow_col_map(schema, sip_key)
+    let (proj_idxs, proj_names) = resolve_arrow_proj(schema, col_map, requested_cols, path)?
+    let cursor_row = 0u64
+    for batch in batches {
+        let nr = batch.num_rows()
+        let batch_end = cursor_row + nr
+        if rows.len() < limit && batch_end > offset {
+            let start = if offset > cursor_row { offset - cursor_row } else { 0u64 }
+            for ri in start..nr {
+                if rows.len() >= limit { break }
+                let row: Vec<str> = []
+                for ci in proj_idxs {
+                    row.push(format_arrow_cell(batch.column(ci), ri, budget.max_cell_bytes))
+                }
+                rows.push(row)
+            }
+        }
+        cursor_row = batch_end
+    }
+    RowSlice {
+        table_name: "data",
+        columns: proj_names,
+        rows,
+        offset,
+        limit,
+        total_rows: .Some(total_rows),
+        truncated: offset + rows.len() < total_rows,
+    }
+}
+
+pub fn arrow_column_stats_bytes(
+    path: str,
+    bytes: [u8],
+    format: DatasetFormat,
+    col_name: str,
+    budget: SafetyBudget,
+    sip_key: std.crypto.SipKey,
+) -> ColumnStats fails { BloodTableError } {
+    let (schema, batches, _) = read_arrow_batches(path, bytes, format, budget)?
+    let col_map = build_arrow_col_map(schema, sip_key)
+    let col_idx = arrow_col_index(schema, col_map, col_name, path)?
+    let type_lbl = arrow_type_label(schema.fields[col_idx].data_type)
+
+    let count = 0u64
+    let nulls = 0u64
+    let has_any = false
+    let all_int = true
+    let all_float = true
+    let min_i = 0i64
+    let max_i = 0i64
+    let sum_i = parquet.I128.zero()
+    let min_f = 0.0
+    let max_f = 0.0
+    let sum_f = 0.0
+    let min_s = ""
+    let max_s = ""
+
+    for batch in batches {
+        let arr = batch.column(col_idx)
+        for ri in 0..arr.len() {
+            count += 1u64
+            if arr.is_null(ri) {
+                nulls += 1u64
+                continue
+            }
+            let cell = format_arrow_cell(arr, ri, budget.max_cell_bytes)
+            if !has_any {
+                min_s = cell.clone()
+                max_s = cell.clone()
+            } else {
+                if compare_str_lex(cell, min_s) < 0i64 { min_s = cell.clone() }
+                if compare_str_lex(cell, max_s) > 0i64 { max_s = cell.clone() }
+            }
+            if all_int {
+                let pi: Option<i64> = try std.num.parse_i64(cell)
+                match pi {
+                    .Some(v) => {
+                        if !has_any { min_i = v; max_i = v }
+                        else {
+                            if v < min_i { min_i = v }
+                            if v > max_i { max_i = v }
+                        }
+                        sum_i.add_i64(v)
+                    }
+                    .None => all_int = false,
+                }
+            }
+            if all_float {
+                let pf: Option<f64> = try std.num.parse_f64(cell)
+                match pf {
+                    .Some(fv) if std.f64.is_finite(fv) => {
+                        if !has_any { min_f = fv; max_f = fv }
+                        else {
+                            if fv < min_f { min_f = fv }
+                            if fv > max_f { max_f = fv }
+                        }
+                        sum_f += fv
+                        if !std.f64.is_finite(sum_f) { all_float = false }
+                    }
+                    _ => all_float = false,
+                }
+            }
+            has_any = true
+        }
+    }
+
+    if !has_any {
+        return ColumnStats { name: col_name.clone(), inferred_type: type_lbl, count, nulls, min_value: "", max_value: "", sum_value: .None }
+    }
+    if all_int {
+        return ColumnStats { name: col_name.clone(), inferred_type: type_lbl, count, nulls, min_value: "${min_i}", max_value: "${max_i}", sum_value: .Some(i128_decimal_str(sum_i)) }
+    }
+    if all_float {
+        return ColumnStats { name: col_name.clone(), inferred_type: type_lbl, count, nulls, min_value: "${min_f}", max_value: "${max_f}", sum_value: .Some("${sum_f}") }
+    }
+    ColumnStats { name: col_name.clone(), inferred_type: type_lbl, count, nulls, min_value: min_s, max_value: max_s, sum_value: .None }
+}
+
+pub fn arrow_query_bytes(
+    path: str,
+    bytes: [u8],
+    format: DatasetFormat,
+    pred_opt: Option<QueryPredicate>,
+    sum_col_opt: Option<str>,
+    requested_cols: [str],
+    offset: u64,
+    limit: u64,
+    budget: SafetyBudget,
+    sip_key: std.crypto.SipKey,
+) -> QueryResult fails { BloodTableError } {
+    let (schema, batches, _) = read_arrow_batches(path, bytes, format, budget)?
+    let col_map = build_arrow_col_map(schema, sip_key)
+    let (proj_idxs, proj_names) = resolve_arrow_proj(schema, col_map, requested_cols, path)?
+    let pred_idx: Option<u64> = match pred_opt {
+        .Some(p) => .Some(arrow_col_index(schema, col_map, p.column, path)?),
+        .None => .None,
+    }
+    let sum_idx: Option<u64> = match sum_col_opt {
+        .Some(sc) => .Some(arrow_col_index(schema, col_map, sc, path)?),
+        .None => .None,
+    }
+
+    let matched = 0u64
+    let rows: Vec<Vec<str>> = []
+    let sum_all_int = true
+    let sum_all_float = true
+    let sum_has_any = false
+    let sum_i = parquet.I128.zero()
+    let sum_f = 0.0
+
+    for batch in batches {
+        let nr = batch.num_rows()
+        for ri in 0..nr {
+            let passes = true
+            if pred_opt is .Some(p) && pred_idx is .Some(pi) {
+                let cell = format_arrow_cell(batch.column(pi), ri, budget.max_cell_bytes)
+                passes = eval_cell_predicate(cell, p.op, p.value)
+            }
+            if !passes { continue }
+            if sum_idx is .Some(si) {
+                let scell = format_arrow_cell(batch.column(si), ri, budget.max_cell_bytes)
+                if !scell.is_empty() {
+                    sum_has_any = true
+                    if sum_all_int {
+                        let pv: Option<i64> = try std.num.parse_i64(scell)
+                        match pv {
+                            .Some(v) => sum_i.add_i64(v),
+                            .None => sum_all_int = false,
+                        }
+                    }
+                    if sum_all_float {
+                        let pf: Option<f64> = try std.num.parse_f64(scell)
+                        match pf {
+                            .Some(fv) if std.f64.is_finite(fv) => {
+                                sum_f += fv
+                                if !std.f64.is_finite(sum_f) { sum_all_float = false }
+                            }
+                            _ => sum_all_float = false,
+                        }
+                    }
+                }
+            }
+            if matched >= offset && rows.len() < limit {
+                let row: Vec<str> = []
+                for ci in proj_idxs {
+                    row.push(format_arrow_cell(batch.column(ci), ri, budget.max_cell_bytes))
+                }
+                rows.push(row)
+            }
+            matched += 1u64
+        }
+    }
+
+    let sum_val: Option<str> = if sum_idx is .Some(_) && sum_has_any {
+        if sum_all_int { .Some(i128_decimal_str(sum_i)) }
+        else if sum_all_float { .Some("${sum_f}") }
+        else { .None }
+    } else {
+        .None
+    }
+
+    QueryResult {
+        format,
+        table_name: "data",
+        matched_count: matched,
+        slice: RowSlice {
+            table_name: "data",
+            columns: proj_names,
+            rows,
+            offset,
+            limit,
+            total_rows: .Some(matched),
+            truncated: offset + rows.len() < matched,
+        },
+        sum_column: match sum_col_opt { .Some(s) => .Some(s.clone()), .None => .None },
+        sum_value: sum_val,
+        note: "",
+    }
+}

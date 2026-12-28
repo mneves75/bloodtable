@@ -1,0 +1,366 @@
+namespace bloodtable
+
+/// Allowed directory roots confining resolved paths (empty with `allow_any` = unconfined).
+@derive(Eq, Show)
+pub struct RootScope {
+    pub roots: Vec<str>
+    pub allow_any: bool
+}
+
+pub fn RootScope.any() -> RootScope {
+    RootScope { roots: [], allow_any: true }
+}
+
+pub fn RootScope.from_roots(roots: [str]) -> RootScope needs { std.sys.Fs } fails { BloodTableError } {
+    if roots.len() == 0u64 {
+        fail bt_err(.Security, "at least one --root directory is required unless --allow-any-path is set")
+    }
+    let resolved: Vec<str> = []
+    for r in roots {
+        let abs = std.path.resolve(r) catch {
+            std.sys.IoError { kind, path } => fail bt_err(.Security, "cannot resolve root '${path}': ${kind}")
+        }
+        resolved.push(abs)
+    }
+    RootScope { roots: resolved, allow_any: false }
+}
+
+/// Resolves `raw_path` and checks it falls inside at least one configured root.
+pub fn RootScope.check_path(
+    scope: RootScope,
+    raw_path: str,
+) -> str needs { std.sys.Fs } fails { BloodTableError } {
+    if raw_path.is_empty() {
+        fail bt_err(.InvalidArgs, "dataset path must not be empty")
+    }
+    if raw_path.contains("\u{0}") {
+        fail bt_err(.Security, "dataset path contains NUL byte")
+    }
+    let resolved = std.path.resolve(raw_path) catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => fail bt_err(.NotFound, "file not found: ${path}"),
+            _ => fail bt_err(.Io, "cannot resolve '${path}': ${kind}"),
+        }
+    }
+    if scope.allow_any {
+        return resolved
+    }
+    let flavor = std.path.host_flavor()
+    for root in scope.roots {
+        if resolved == root || std.path.is_under_in(flavor, resolved, root) {
+            return resolved
+        }
+    }
+    fail bt_err(.Security, "path escapes allowed --root scope: ${raw_path}")
+}
+
+/// Checks file existence/size via `lstat`, then reads with `O_NOFOLLOW` and `SafetyBudget` cap.
+pub fn read_file_bounded_nofollow(
+    resolved_path: str,
+    budget: SafetyBudget,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { BloodTableError } {
+    let st = std.sys.Fs.lstat(resolved_path) catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => fail bt_err(.NotFound, "file not found: ${path}"),
+            _ => fail bt_err(.Io, "cannot stat '${path}': ${kind}"),
+        }
+    }
+    match st.kind {
+        .File => ()
+        .Symlink => fail bt_err(.Security, "refusing symlink at final path component: ${resolved_path}")
+        .Dir => fail bt_err(.InvalidArgs, "expected a regular file, got directory: ${resolved_path}")
+        .Other => fail bt_err(.Security, "refusing non-regular file (FIFO/device/socket): ${resolved_path}")
+    }
+    if st.len > budget.max_file_bytes {
+        let limit_mb = budget.max_file_bytes / (1024u64 * 1024u64)
+        let size_mb = st.len / (1024u64 * 1024u64)
+        fail bt_err(.Budget, "file size ${size_mb} MiB exceeds max_file_bytes limit (${limit_mb} MiB); raise with --max-file-mb up to 512")
+    }
+    std.sys.Fs.read_regular_bounded_nofollow(resolved_path, budget.max_file_bytes) catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => fail bt_err(.NotFound, "file not found: ${path}"),
+            .Invalid => fail bt_err(.Budget, "file exceeded max_file_bytes or is not regular: ${path}"),
+            _ => fail bt_err(.Io, "failed reading '${path}': ${kind}"),
+        }
+    }
+}
+
+/// Checks a SQLite file and any existing `-wal`, `-shm`, `-journal` sidecars are regular non-symlinks.
+pub fn check_sqlite_files_regular(resolved_db: str) -> std.sys.Stat needs { std.sys.Fs } fails { BloodTableError } {
+    let db_stat = std.sys.Fs.lstat(resolved_db) catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => fail bt_err(.NotFound, "database not found: ${path}"),
+            _ => fail bt_err(.Io, "cannot stat '${path}': ${kind}"),
+        }
+    }
+    if !(db_stat.kind is .File) {
+        fail bt_err(.Security, "refusing non-regular or symlink SQLite database: ${resolved_db}")
+    }
+    let suffixes: [str; 3] = ["-wal", "-shm", "-journal"]
+    for suf in suffixes {
+        let sidecar = "${resolved_db}${suf}"
+        let sc_res = try std.sys.Fs.lstat(sidecar)
+        if sc_res is .Ok(sc_st) {
+            if !(sc_st.kind is .File) {
+                fail bt_err(.Security, "refusing symlink or non-regular SQLite sidecar: ${sidecar}")
+            }
+        }
+    }
+    db_stat
+}
+
+/// Reads up to `n` leading bytes from a regular non-symlink file for format detection.
+pub fn peek_file_header(resolved_path: str, max_peek: u64) -> Vec<u8> needs { std.sys.Fs } fails { BloodTableError } {
+    let st = std.sys.Fs.lstat(resolved_path) catch {
+        std.sys.IoError { kind, path } => match kind {
+            .NotFound => fail bt_err(.NotFound, "file not found: ${path}"),
+            _ => fail bt_err(.Io, "cannot stat '${path}': ${kind}"),
+        }
+    }
+    if !(st.kind is .File) {
+        fail bt_err(.Security, "refusing symlink or non-regular file: ${resolved_path}")
+    }
+    let fd = std.sys.Fs.open(resolved_path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind, path } => fail bt_err(.Io, "cannot open '${path}': ${kind}")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let want = std.num.min(st.len, max_peek)
+    if want == 0u64 {
+        return []
+    }
+    std.sys.Fs.read_exact_at(fd, 0u64, want) catch {
+        std.sys.IoError { kind, path } => fail bt_err(.Io, "cannot read header of '${path}': ${kind}")
+    }
+}
+
+/// Truncates `s` to at most `max_bytes` on a valid UTF-8 character boundary.
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0..cut].clone()
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn str_eq_ascii_ci(bytes: [u8], start: u64, end: u64, upper: str) -> bool {
+    if end - start != upper.len() {
+        return false
+    }
+    for i in 0..upper.len() {
+        if ascii_upper_byte(bytes[start + i]) != upper.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn skip_sql_ws_and_comments(bytes: [u8], start: u64) -> u64 {
+    let pos = start
+    let n = bytes.len()
+    while pos < n {
+        let b = bytes[pos]
+        if is_ws_byte(b) {
+            pos += 1u64
+            continue
+        }
+        if b == '-' && pos + 1u64 < n && bytes[pos + 1u64] == '-' {
+            pos += 2u64
+            while pos < n && bytes[pos] != '\n' {
+                pos += 1u64
+            }
+            continue
+        }
+        if b == '/' && pos + 1u64 < n && bytes[pos + 1u64] == '*' {
+            pos += 2u64
+            while pos + 1u64 < n && !(bytes[pos] == '*' && bytes[pos + 1u64] == '/') {
+                pos += 1u64
+            }
+            if pos + 1u64 < n {
+                pos += 2u64
+            } else {
+                pos = n
+            }
+            continue
+        }
+        break
+    }
+    pos
+}
+
+/// Defense-in-depth read-only SQL check (engine open_with_key + prepare + step bounds are primary).
+/// Skips comments and quoted strings; requires a single `SELECT`, `WITH ... SELECT/VALUES`, or
+/// `VALUES` statement without trailing statements or top-level write keywords.
+pub fn check_readonly_sql(sql: str) fails { BloodTableError } {
+    let bytes = std.bytes.of_str(sql)
+    let n = bytes.len()
+    let pos = skip_sql_ws_and_comments(bytes.view_of(), 0u64)
+    if pos >= n {
+        fail bt_err(.InvalidQuery, "SQL query is empty")
+    }
+    let first_start = pos
+    while pos < n && is_ident_byte(bytes[pos]) {
+        pos += 1u64
+    }
+    let first_end = pos
+    if first_end == first_start {
+        fail bt_err(.InvalidQuery, "SQL query must start with SELECT, WITH, or VALUES")
+    }
+    let is_select = str_eq_ascii_ci(bytes.view_of(), first_start, first_end, "SELECT")
+    let is_with = str_eq_ascii_ci(bytes.view_of(), first_start, first_end, "WITH")
+    let is_values = str_eq_ascii_ci(bytes.view_of(), first_start, first_end, "VALUES")
+    if !is_select && !is_with && !is_values {
+        fail bt_err(.InvalidQuery, "only single read-only SELECT, WITH, or VALUES queries are allowed")
+    }
+
+    // Track single-quoted strings, double-quoted identifiers, parens, and semicolons.
+    let depth: u64 = 0u64
+    let seen_semi = false
+    let in_with_body = is_with
+    let scan = first_end
+    while scan < n {
+        scan = skip_sql_ws_and_comments(bytes.view_of(), scan)
+        if scan >= n {
+            break
+        }
+        let c = bytes[scan]
+        if seen_semi {
+            fail bt_err(.InvalidQuery, "multiple SQL statements are not allowed")
+        }
+        if c == ';' {
+            seen_semi = true
+            scan += 1u64
+            continue
+        }
+        if c == '\'' || c == '"' || c == '`' {
+            let q = c
+            scan += 1u64
+            while scan < n {
+                if bytes[scan] == q {
+                    if scan + 1u64 < n && bytes[scan + 1u64] == q {
+                        scan += 2u64
+                        continue
+                    }
+                    scan += 1u64
+                    break
+                }
+                scan += 1u64
+            }
+            continue
+        }
+        if c == '[' {
+            scan += 1u64
+            while scan < n && bytes[scan] != ']' {
+                scan += 1u64
+            }
+            if scan < n { scan += 1u64 }
+            continue
+        }
+        if c == '(' {
+            depth += 1u64
+            scan += 1u64
+            continue
+        }
+        if c == ')' {
+            if depth > 0u64 { depth -= 1u64 }
+            scan += 1u64
+            continue
+        }
+        if is_ident_byte(c) {
+            let ws = scan
+            while scan < n && is_ident_byte(bytes[scan]) {
+                scan += 1u64
+            }
+            if in_with_body && depth == 0u64 {
+                if str_eq_ascii_ci(bytes.view_of(), ws, scan, "SELECT")
+                    || str_eq_ascii_ci(bytes.view_of(), ws, scan, "VALUES")
+                {
+                    in_with_body = false
+                } else if str_eq_ascii_ci(bytes.view_of(), ws, scan, "INSERT")
+                    || str_eq_ascii_ci(bytes.view_of(), ws, scan, "UPDATE")
+                    || str_eq_ascii_ci(bytes.view_of(), ws, scan, "DELETE")
+                    || str_eq_ascii_ci(bytes.view_of(), ws, scan, "REPLACE")
+                {
+                    fail bt_err(.InvalidQuery, "mutating WITH/CTE queries are not allowed")
+                }
+            }
+            continue
+        }
+        scan += 1u64
+    }
+    if in_with_body {
+        fail bt_err(.InvalidQuery, "WITH query must end with a SELECT or VALUES statement")
+    }
+}
+
+/// Parses a structured comparison predicate (`column op value`).
+pub fn parse_predicate(raw: str) -> QueryPredicate fails { BloodTableError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail bt_err(.InvalidQuery, "predicate must not be empty")
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = bytes[i]
+        if c == '=' || c == '!' || c == '<' || c == '>' {
+            let op_start = i
+            let op_len: u64 = 1u64
+            let op: QueryOp = .Eq
+            if c == '=' && i + 1u64 < n && bytes[i + 1u64] == '=' {
+                op = .Eq
+                op_len = 2u64
+            } else if c == '=' {
+                op = .Eq
+            } else if c == '!' && i + 1u64 < n && bytes[i + 1u64] == '=' {
+                op = .Ne
+                op_len = 2u64
+            } else if c == '<' && i + 1u64 < n && bytes[i + 1u64] == '=' {
+                op = .Le
+                op_len = 2u64
+            } else if c == '<' {
+                op = .Lt
+            } else if c == '>' && i + 1u64 < n && bytes[i + 1u64] == '=' {
+                op = .Ge
+                op_len = 2u64
+            } else if c == '>' {
+                op = .Gt
+            } else {
+                fail bt_err(.InvalidQuery, "unsupported operator in predicate '${trimmed}'; use ==, !=, <, <=, >, >=")
+            }
+            let col = trimmed[0..op_start].trim()
+            let val_raw = trimmed[op_start + op_len..n].trim()
+            let val = strip_matching_quotes(val_raw)
+            if col.is_empty() {
+                fail bt_err(.InvalidQuery, "missing column name in predicate '${trimmed}'")
+            }
+            return QueryPredicate { column: col, op, value: val }
+        }
+        i += 1u64
+    }
+    fail bt_err(.InvalidQuery, "missing operator in predicate '${trimmed}'; expected '<col> <op> <val>'")
+}
+
+priv fn strip_matching_quotes(s: str) -> str {
+    let n = s.len()
+    if n >= 2u64 {
+        let first = s.byte(0u64)
+        let last = s.byte(n - 1u64)
+        if (first == '\'' && last == '\'') || (first == '"' && last == '"') {
+            return s[1..n - 1u64].clone()
+        }
+    }
+    s.clone()
+}

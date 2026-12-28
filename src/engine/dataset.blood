@@ -1,0 +1,280 @@
+namespace bloodtable
+
+/// 1-slot cached CSV/TSV index keyed by `(resolved_path, len, modified_ns)` for MCP reuse.
+pub struct CsvCache {
+    pub entry: Option<CsvDataset>
+}
+
+pub fn CsvCache.new() -> CsvCache {
+    CsvCache { entry: .None }
+}
+
+priv fn resolve_and_detect(
+    raw_path: str,
+    scope: RootScope,
+) -> (str, DatasetFormat) needs { std.sys.Fs } fails { BloodTableError } {
+    let resolved = scope.check_path(raw_path)?
+    let head = peek_file_header(resolved, 32u64)?
+    let fmt = detect_format(resolved, head.view_of())?
+    (resolved, fmt)
+}
+
+pub fn engine_inspect(
+    raw_path: str,
+    table_opt: Option<str>,
+    scope: RootScope,
+    budget: SafetyBudget,
+) -> DatasetInfo needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let (resolved, fmt) = resolve_and_detect(raw_path, scope)?
+    match fmt {
+        .Csv | .Tsv => {
+            let raw = read_file_bounded_nofollow(resolved, budget)?
+            let data = std.bytes.Bytes.into_vec(move raw)
+            let st = std.sys.Fs.lstat(resolved) catch { _ => fail bt_err(.Io, "cannot stat '${resolved}'") }
+            let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
+            let ds = CsvDataset.from_owned(resolved, move data, fmt, budget, key, st.len, st.modified.ns)?
+            ds.info()
+        }
+        .Sqlite => sqlite_inspect(resolved, table_opt, budget)?
+        .ArrowFile | .ArrowStream => {
+            let raw = read_file_bounded_nofollow(resolved, budget)?
+            arrow_inspect_bytes(resolved, raw.view_of(), fmt, budget)?
+        }
+        .Parquet => {
+            let raw = read_file_bounded_nofollow(resolved, budget)?
+            parquet_inspect_bytes(resolved, raw.view_of())?
+        }
+    }
+}
+
+pub fn engine_inspect_cached(
+    raw_path: str,
+    table_opt: Option<str>,
+    scope: RootScope,
+    budget: SafetyBudget,
+    mut cache: CsvCache,
+) -> DatasetInfo needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let (resolved, fmt) = resolve_and_detect(raw_path, scope)?
+    match fmt {
+        .Csv | .Tsv => {
+            let st = std.sys.Fs.lstat(resolved) catch { _ => fail bt_err(.Io, "cannot stat '${resolved}'") }
+            if cache.entry is .Some(hit) {
+                if hit.path == resolved && hit.file_len == st.len && hit.modified_ns == st.modified.ns && hit.format == fmt {
+                    return hit.info()
+                }
+            }
+            let raw = read_file_bounded_nofollow(resolved, budget)?
+            let data = std.bytes.Bytes.into_vec(move raw)
+            let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
+            let ds = CsvDataset.from_owned(resolved, move data, fmt, budget, key, st.len, st.modified.ns)?
+            let info = ds.info()
+            cache.entry = .Some(move ds)
+            info
+        }
+        _ => engine_inspect(raw_path, table_opt, scope, budget)?
+    }
+}
+
+pub fn engine_sample_rows_cached(
+    raw_path: str,
+    table_opt: Option<str>,
+    requested_cols: [str],
+    offset: u64,
+    limit: u64,
+    scope: RootScope,
+    budget: SafetyBudget,
+    mut cache: CsvCache,
+) -> (DatasetFormat, RowSlice) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let (resolved, fmt) = resolve_and_detect(raw_path, scope)?
+    match fmt {
+        .Csv | .Tsv => {
+            let st = std.sys.Fs.lstat(resolved) catch { _ => fail bt_err(.Io, "cannot stat '${resolved}'") }
+            let hit_ok = false
+            if cache.entry is .Some(hit) {
+                if hit.path == resolved && hit.file_len == st.len && hit.modified_ns == st.modified.ns && hit.format == fmt {
+                    hit_ok = true
+                }
+            }
+            if !hit_ok {
+                let raw = read_file_bounded_nofollow(resolved, budget)?
+                let data = std.bytes.Bytes.into_vec(move raw)
+                let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
+                let ds = CsvDataset.from_owned(resolved, move data, fmt, budget, key, st.len, st.modified.ns)?
+                cache.entry = .Some(move ds)
+            }
+            let slice = match cache.entry {
+                .Some(ds) => ds.sample_rows(offset, limit, requested_cols)?,
+                .None => fail bt_err(.Io, "cache error"),
+            }
+            (fmt, slice)
+        }
+        .Sqlite => {
+            let sl = sqlite_sample_rows(resolved, table_opt, requested_cols, offset, limit, budget)?
+            (fmt, sl)
+        }
+        .ArrowFile | .ArrowStream => {
+            let raw = read_file_bounded_nofollow(resolved, budget)?
+            let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
+            let sl = arrow_sample_rows_bytes(resolved, raw.view_of(), fmt, requested_cols, offset, limit, budget, key)?
+            (fmt, sl)
+        }
+        .Parquet => fail bt_err(.Unsupported, "Parquet row-page browsing is not supported in v1. ${PARQUET_V1_LIMIT_NOTE}"),
+    }
+}
+
+pub fn engine_column_stats_cached(
+    raw_path: str,
+    table_opt: Option<str>,
+    col_opt: Option<str>,
+    scope: RootScope,
+    budget: SafetyBudget,
+    mut cache: CsvCache,
+) -> (DatasetFormat, Vec<ColumnStats>) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let (resolved, fmt) = resolve_and_detect(raw_path, scope)?
+    match fmt {
+        .Csv | .Tsv => {
+            let st = std.sys.Fs.lstat(resolved) catch { _ => fail bt_err(.Io, "cannot stat '${resolved}'") }
+            let hit_ok = false
+            if cache.entry is .Some(hit) {
+                if hit.path == resolved && hit.file_len == st.len && hit.modified_ns == st.modified.ns && hit.format == fmt {
+                    hit_ok = true
+                }
+            }
+            if !hit_ok {
+                let raw = read_file_bounded_nofollow(resolved, budget)?
+                let data = std.bytes.Bytes.into_vec(move raw)
+                let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
+                let ds = CsvDataset.from_owned(resolved, move data, fmt, budget, key, st.len, st.modified.ns)?
+                cache.entry = .Some(move ds)
+            }
+            let out: Vec<ColumnStats> = []
+            match cache.entry {
+                .Some(ds) => {
+                    match col_opt {
+                        .Some(cn) => out.push(ds.column_stats(cn)?),
+                        .None => {
+                            for c in ds.columns {
+                                out.push(ds.column_stats(c.name)?)
+                            }
+                        }
+                    }
+                }
+                .None => fail bt_err(.Io, "cache error"),
+            }
+            (fmt, out)
+        }
+        .Sqlite => {
+            let info = sqlite_inspect(resolved, table_opt, budget)?
+            let out: Vec<ColumnStats> = []
+            match col_opt {
+                .Some(cn) => out.push(sqlite_column_stats(resolved, .Some(info.table_name), cn, budget)?),
+                .None => {
+                    for c in info.columns {
+                        out.push(sqlite_column_stats(resolved, .Some(info.table_name.clone()), c.name, budget)?)
+                    }
+                }
+            }
+            (fmt, out)
+        }
+        .ArrowFile | .ArrowStream => {
+            let raw = read_file_bounded_nofollow(resolved, budget)?
+            let info = arrow_inspect_bytes(resolved, raw.view_of(), fmt, budget)?
+            let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
+            let out: Vec<ColumnStats> = []
+            match col_opt {
+                .Some(cn) => out.push(arrow_column_stats_bytes(resolved, raw.view_of(), fmt, cn, budget, key)?),
+                .None => {
+                    for c in info.columns {
+                        out.push(arrow_column_stats_bytes(resolved, raw.view_of(), fmt, c.name, budget, key)?)
+                    }
+                }
+            }
+            (fmt, out)
+        }
+        .Parquet => {
+            let raw = read_file_bounded_nofollow(resolved, budget)?
+            let info = parquet_inspect_bytes(resolved, raw.view_of())?
+            let out: Vec<ColumnStats> = []
+            match col_opt {
+                .Some(cn) => out.push(parquet_column_stats_bytes(resolved, raw.view_of(), cn)?),
+                .None => {
+                    for c in info.columns {
+                        let s_res = try parquet_column_stats_bytes(resolved, raw.view_of(), c.name)
+                        match s_res {
+                            .Ok(st) => out.push(st),
+                            .Err(BloodTableError { message, .. }) => {
+                                out.push(ColumnStats {
+                                    name: c.name.clone(),
+                                    inferred_type: c.type_label.clone(),
+                                    count: 0u64,
+                                    nulls: 0u64,
+                                    min_value: "unsupported",
+                                    max_value: truncate_utf8(message, 160u64),
+                                    sum_value: .None,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            (fmt, out)
+        }
+    }
+}
+
+pub fn engine_query_cached(
+    raw_path: str,
+    table_opt: Option<str>,
+    sql_opt: Option<str>,
+    pred_opt: Option<QueryPredicate>,
+    sum_col_opt: Option<str>,
+    requested_cols: [str],
+    offset: u64,
+    limit: u64,
+    scope: RootScope,
+    budget: SafetyBudget,
+    mut cache: CsvCache,
+) -> QueryResult needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let (resolved, fmt) = resolve_and_detect(raw_path, scope)?
+    match fmt {
+        .Csv | .Tsv => {
+            if sql_opt is .Some(_) {
+                fail bt_err(.Unsupported, "SQL queries (--sql) are only supported on SQLite datasets in v1; use --where for CSV/TSV")
+            }
+            let st = std.sys.Fs.lstat(resolved) catch { _ => fail bt_err(.Io, "cannot stat '${resolved}'") }
+            let hit_ok = false
+            if cache.entry is .Some(hit) {
+                if hit.path == resolved && hit.file_len == st.len && hit.modified_ns == st.modified.ns && hit.format == fmt {
+                    hit_ok = true
+                }
+            }
+            if !hit_ok {
+                let raw = read_file_bounded_nofollow(resolved, budget)?
+                let data = std.bytes.Bytes.into_vec(move raw)
+                let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
+                let ds = CsvDataset.from_owned(resolved, move data, fmt, budget, key, st.len, st.modified.ns)?
+                cache.entry = .Some(move ds)
+            }
+            match cache.entry {
+                .Some(ds) => ds.query(pred_opt, sum_col_opt, requested_cols, offset, limit)?,
+                .None => fail bt_err(.Io, "cache error"),
+            }
+        }
+        .Sqlite => sqlite_query(resolved, table_opt, sql_opt, pred_opt, sum_col_opt, requested_cols, offset, limit, budget)?
+        .ArrowFile | .ArrowStream => {
+            if sql_opt is .Some(_) {
+                fail bt_err(.Unsupported, "SQL queries (--sql) are only supported on SQLite datasets in v1; use --where for Arrow/Feather")
+            }
+            let raw = read_file_bounded_nofollow(resolved, budget)?
+            let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
+            arrow_query_bytes(resolved, raw.view_of(), fmt, pred_opt, sum_col_opt, requested_cols, offset, limit, budget, key)?
+        }
+        .Parquet => {
+            if sql_opt is .Some(_) {
+                fail bt_err(.Unsupported, "SQL queries (--sql) are only supported on SQLite datasets in v1; use --where + --sum for Parquet")
+            }
+            let raw = read_file_bounded_nofollow(resolved, budget)?
+            parquet_filter_sum_bytes(resolved, raw.view_of(), pred_opt, sum_col_opt)?
+        }
+    }
+}

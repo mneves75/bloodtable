@@ -1,0 +1,69 @@
+namespace bloodtable
+
+test "csv sparse index handles quoted embedded newlines and bounded paging" {
+    let body = "id,name,note\n1,alice,\"line1\nline2\"\n2,bob,plain\n3,carol,\"has, comma\"\n"
+    let bytes = std.bytes.of_str(body)
+    let k = std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+    let ds = CsvDataset.open_bytes("test.csv", bytes.view_of(), .Csv, SafetyBudget.default(), k)?
+    assert ds.row_count == 3u64
+    assert ds.columns.len() == 3u64
+
+    let page = ds.sample_rows(1u64, 2u64, [])?
+    assert page.rows.len() == 2u64
+    assert page.rows[0][0] == "2"
+    assert page.rows[0][1] == "bob"
+    assert page.rows[1][0] == "3"
+    assert page.rows[1][2] == "has, comma"
+
+    let q_page = ds.sample_rows(0u64, 1u64, ["note"])?
+    assert q_page.columns.len() == 1u64
+    assert q_page.rows[0][0] == "line1\nline2"
+}
+
+test "csv column_stats downgrades cleanly on late text overflow and NaN" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("id,late_txt,late_ovf,late_nan,pure_int,pure_flt\n")
+    for i in 0..1005u64 {
+        b.push_str("${i},${i},${i},${i},${i},${i}.5\n")
+    }
+    b.push_str("1005,oops,999999999999999999999999,NaN,1005,1005.5\n")
+    let k = std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+    let ds = CsvDataset.open_bytes("late.csv", b.view_of(), .Csv, SafetyBudget.default(), k)?
+    assert ds.row_count == 1006u64
+
+    let st_int = ds.column_stats("pure_int")?
+    assert st_int.inferred_type == "int64"
+    assert st_int.count == 1006u64
+    assert st_int.nulls == 0u64
+    assert st_int.sum_value == .Some("505515")
+
+    let st_flt = ds.column_stats("pure_flt")?
+    assert st_flt.inferred_type == "float64"
+    assert st_flt.sum_value is .Some(_)
+
+    let st_txt = ds.column_stats("late_txt")?
+    assert st_txt.inferred_type == "text"
+    assert st_txt.sum_value is .None
+
+    let st_ovf = ds.column_stats("late_ovf")?
+    assert st_ovf.inferred_type == "text"
+    assert st_ovf.sum_value is .None
+
+    let st_nan = ds.column_stats("late_nan")?
+    assert st_nan.inferred_type == "text"
+    assert st_nan.sum_value is .None
+}
+
+test "csv query filters rows and computes optional exact sum" {
+    let body = "id,region,price,cat\n1,5,10.5,a\n2,6,20.0,b\n3,5,30.5,a\n4,5,,a\n"
+    let k = std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+    let ds = CsvDataset.open_bytes("q.csv", std.bytes.of_str(body).view_of(), .Csv, SafetyBudget.default(), k)?
+    let pred = parse_predicate("region == 5")?
+    let res = ds.query(.Some(pred), .Some("id"), [], 0u64, 10u64)?
+    assert res.matched_count == 3u64
+    assert res.slice.rows.len() == 3u64
+    assert res.sum_value == .Some("8")
+
+    let bad = try ds.query(.Some(parse_predicate("missing == 1")?), .None, [], 0u64, 10u64)
+    assert bad is .Err(_)
+}

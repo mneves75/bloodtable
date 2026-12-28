@@ -1,0 +1,541 @@
+namespace bloodtable
+
+pub const CSV_INDEX_STRIDE: u64 = 1024u64
+
+/// Reusable in-memory CSV/TSV dataset with quote-aware sparse byte-offset index.
+pub struct CsvDataset {
+    pub path: str
+    pub format: DatasetFormat
+    pub opts: csv.Options
+    pub data: Vec<u8>
+    pub data_start: u64
+    pub offsets: Vec<u64>
+    pub row_count: u64
+    pub columns: Vec<ColumnInfo>
+    pub col_map: std.SecureMap<str, u64>
+    pub budget: SafetyBudget
+    pub file_len: u64
+    pub modified_ns: i64
+}
+
+priv fn csv_opts_for(fmt: DatasetFormat) -> csv.Options {
+    match fmt {
+        .Tsv => csv.Options.tsv(),
+        _ => csv.Options.rfc4180(),
+    }
+}
+
+priv fn bytes_to_lossy_str(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn format_csv_cell(raw: [u8], max_bytes: u64) -> str {
+    let s = bytes_to_lossy_str(raw)
+    truncate_utf8(s, max_bytes)
+}
+
+priv fn csv_col_index(ds: CsvDataset, name: str) -> u64 fails { BloodTableError } {
+    match ds.col_map.get_cloned_str(name) {
+        .Some(idx) => idx,
+        .None => fail bt_err(.InvalidQuery, "unknown column '${name}' in '${ds.path}'"),
+    }
+}
+
+priv fn resolve_csv_projection(
+    ds: CsvDataset,
+    requested: [str],
+) -> (Vec<u64>, Vec<str>) fails { BloodTableError } {
+    let idxs: Vec<u64> = []
+    let names: Vec<str> = []
+    if requested.len() == 0u64 {
+        for i in 0..ds.columns.len() {
+            idxs.push(i)
+            names.push(ds.columns[i].name.clone())
+        }
+        return (idxs, names)
+    }
+    for name in requested {
+        let idx = csv_col_index(ds, name)?
+        idxs.push(idx)
+        names.push(ds.columns[idx].name.clone())
+    }
+    (idxs, names)
+}
+
+pub fn CsvDataset.open_bytes(
+    path: str,
+    src: [u8],
+    format: DatasetFormat,
+    budget: SafetyBudget,
+    sip_key: std.crypto.SipKey,
+) -> CsvDataset fails { BloodTableError } {
+    let buf = std.bytes.Bytes.with_capacity(src.len())
+    buf.push_bytes(src)
+    let owned = std.bytes.Bytes.into_vec(move buf)
+    CsvDataset.from_owned(path, move owned, format, budget, sip_key, src.len(), 0i64)?
+}
+
+pub fn CsvDataset.from_owned(
+    path: str,
+    move data: Vec<u8>,
+    format: DatasetFormat,
+    budget: SafetyBudget,
+    sip_key: std.crypto.SipKey,
+    file_len: u64,
+    modified_ns: i64,
+) -> CsvDataset fails { BloodTableError } {
+    let opts = csv_opts_for(format)
+    let bytes = data.view_of()
+    let bom = csv.bom_len(bytes)
+    let cur = csv.Cursor.new(bom, 1u64)
+    let rec = csv.OwnedRecord.new()
+    let hdr_opt = cur.next_record(bytes, opts, mut rec) catch {
+        e => fail bt_err(.Corrupt, "CSV header parse error in '${path}': ${e}")
+    }
+    let columns: Vec<ColumnInfo> = []
+    let col_map: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(sip_key)
+    let data_start = bom
+    let start_line = 1u64
+    if hdr_opt is .Some(hdr_row) {
+        data_start = hdr_row.next
+        start_line = hdr_row.line
+        for i in 0..rec.len() {
+            let raw_name = bytes_to_lossy_str(rec.field(i))
+            let col_name = if raw_name.is_empty() { "col_${i}" } else { raw_name }
+            if !col_map.contains_str(col_name) {
+                col_map.insert(col_name.clone(), i)
+            }
+            columns.push(ColumnInfo { name: col_name, type_label: "text", nullable: true })
+        }
+    }
+
+    // Build quote-aware sparse byte-offset index (1 entry per CSV_INDEX_STRIDE rows).
+    let offsets: Vec<u64> = []
+    let idx_res = csv.index_rows_prefix(
+        bytes,
+        data_start,
+        start_line,
+        opts,
+        true,
+        CSV_INDEX_STRIDE,
+        0u64,
+        0u64,
+        mut offsets,
+    ) catch {
+        e => fail bt_err(.Corrupt, "CSV parse error in '${path}': ${e}")
+    }
+    let row_count = idx_res.rows
+    CsvDataset {
+        path: path.clone(),
+        format,
+        opts,
+        data,
+        data_start,
+        offsets,
+        row_count,
+        columns,
+        col_map,
+        budget,
+        file_len,
+        modified_ns,
+    }
+}
+
+pub fn CsvDataset.info(ds: CsvDataset) -> DatasetInfo {
+    let cols: Vec<ColumnInfo> = []
+    for c in ds.columns {
+        cols.push(ColumnInfo { name: c.name.clone(), type_label: c.type_label.clone(), nullable: c.nullable })
+    }
+    let tbls: Vec<TableSummary> = [TableSummary { name: "data", kind: "table", row_count: .Some(ds.row_count) }]
+    DatasetInfo {
+        path: ds.path.clone(),
+        format: ds.format,
+        byte_len: ds.file_len,
+        table_name: "data",
+        tables: tbls,
+        row_count: .Some(ds.row_count),
+        batch_count: 1u64,
+        row_group_count: 0u64,
+        columns: cols,
+        note: "",
+    }
+}
+
+priv fn csv_cursor_at_row(ds: CsvDataset, row_idx: u64) -> csv.Cursor {
+    let bucket = row_idx / CSV_INDEX_STRIDE
+    let start_off = if bucket < ds.offsets.len() {
+        ds.offsets[bucket]
+    } else {
+        ds.data_start
+    }
+    let cur = csv.Cursor.new(start_off, 1u64)
+    let skip = if bucket < ds.offsets.len() {
+        row_idx % CSV_INDEX_STRIDE
+    } else {
+        row_idx
+    }
+    let rec = csv.OwnedRecord.new()
+    let bytes = ds.data.view_of()
+    for _ in 0..skip {
+        let nxt = cur.next_record(bytes, ds.opts, mut rec) catch { _ => .None }
+        if nxt is .None {
+            break
+        }
+    }
+    cur
+}
+
+pub fn CsvDataset.sample_rows(
+    ds: CsvDataset,
+    offset: u64,
+    limit: u64,
+    requested_cols: [str],
+) -> RowSlice fails { BloodTableError } {
+    let (idxs, names) = resolve_csv_projection(ds, requested_cols)?
+    let rows: Vec<Vec<str>> = []
+    if offset >= ds.row_count || limit == 0u64 {
+        return RowSlice {
+            table_name: "data",
+            columns: names,
+            rows,
+            offset,
+            limit,
+            total_rows: .Some(ds.row_count),
+            truncated: false,
+        }
+    }
+    let cur = csv_cursor_at_row(ds, offset)
+    let rec = csv.OwnedRecord.new()
+    let bytes = ds.data.view_of()
+    let fetched = 0u64
+    while fetched < limit {
+        let nxt = cur.next_record(bytes, ds.opts, mut rec) catch {
+            e => fail bt_err(.Corrupt, "CSV row decode error in '${ds.path}': ${e}")
+        }
+        if nxt is .None {
+            break
+        }
+        let row: Vec<str> = []
+        for ci in idxs {
+            let cell = if ci < rec.len() {
+                format_csv_cell(rec.field(ci), ds.budget.max_cell_bytes)
+            } else {
+                ""
+            }
+            row.push(cell)
+        }
+        rows.push(row)
+        fetched += 1u64
+    }
+    let truncated = offset + rows.len() < ds.row_count
+    RowSlice {
+        table_name: "data",
+        columns: names,
+        rows,
+        offset,
+        limit,
+        total_rows: .Some(ds.row_count),
+        truncated,
+    }
+}
+
+priv fn is_pure_int_syntax(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 { return false }
+    let start = if s.byte(0u64) == '-' || s.byte(0u64) == '+' { 1u64 } else { 0u64 }
+    if start >= n { return false }
+    for i in start..n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn parse_finite_f64(s: str) -> Option<f64> {
+    let f = std.num.parse_f64(s) catch { _ => return .None }
+    if std.f64.is_finite(f) { .Some(f) } else { .None }
+}
+
+priv fn cmp_ordering_matches(ord: i64, op: QueryOp) -> bool {
+    match op {
+        .Eq => ord == 0i64,
+        .Ne => ord != 0i64,
+        .Lt => ord < 0i64,
+        .Le => ord <= 0i64,
+        .Gt => ord > 0i64,
+        .Ge => ord >= 0i64,
+    }
+}
+
+priv fn compare_str_lex(a: str, b: str) -> i64 {
+    let ord = std.bytes.cmp(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+    match ord {
+        .Less => -1i64,
+        .Equal => 0i64,
+        .Greater => 1i64,
+    }
+}
+
+pub fn eval_cell_predicate(cell: str, op: QueryOp, target: str) -> bool {
+    let ci: Option<i64> = try std.num.parse_i64(cell)
+    let ti: Option<i64> = try std.num.parse_i64(target)
+    if ci is .Some(a) && ti is .Some(b) {
+        let ord = if a < b { -1i64 } else if a > b { 1i64 } else { 0i64 }
+        return cmp_ordering_matches(ord, op)
+    }
+    let cf = parse_finite_f64(cell)
+    let tf = parse_finite_f64(target)
+    if cf is .Some(a) && tf is .Some(b) {
+        let ord = if a < b { -1i64 } else if a > b { 1i64 } else { 0i64 }
+        return cmp_ordering_matches(ord, op)
+    }
+    cmp_ordering_matches(compare_str_lex(cell, target), op)
+}
+
+/// Full-column exact statistics scan (no sampled type guess; downgrades cleanly to `text`).
+pub fn CsvDataset.column_stats(ds: CsvDataset, col_name: str) -> ColumnStats fails { BloodTableError } {
+    let col_idx = csv_col_index(ds, col_name)?
+    let cur = csv.Cursor.new(ds.data_start, 1u64)
+    let rec = csv.OwnedRecord.new()
+    let bytes = ds.data.view_of()
+
+    let count = 0u64
+    let nulls = 0u64
+    let all_int = true
+    let all_float = true
+    let has_any = false
+    let min_i = 0i64
+    let max_i = 0i64
+    let sum_i = parquet.I128.zero()
+    let min_f = 0.0
+    let max_f = 0.0
+    let sum_f = 0.0
+    let min_s = ""
+    let max_s = ""
+
+    while true {
+        let nxt = cur.next_record(bytes, ds.opts, mut rec) catch {
+            e => fail bt_err(.Corrupt, "CSV stats scan error in '${ds.path}': ${e}")
+        }
+        if nxt is .None {
+            break
+        }
+        count += 1u64
+        if col_idx >= rec.len() {
+            nulls += 1u64
+            continue
+        }
+        let raw_cell = bytes_to_lossy_str(rec.field(col_idx))
+        if raw_cell.is_empty() {
+            nulls += 1u64
+            continue
+        }
+        if !has_any {
+            min_s = raw_cell.clone()
+            max_s = raw_cell.clone()
+        } else {
+            if compare_str_lex(raw_cell, min_s) < 0i64 { min_s = raw_cell.clone() }
+            if compare_str_lex(raw_cell, max_s) > 0i64 { max_s = raw_cell.clone() }
+        }
+        if all_int {
+            let pi: Option<i64> = try std.num.parse_i64(raw_cell)
+            match pi {
+                .Some(v) => {
+                    if !has_any {
+                        min_i = v
+                        max_i = v
+                    } else {
+                        if v < min_i { min_i = v }
+                        if v > max_i { max_i = v }
+                    }
+                    sum_i.add_i64(v)
+                }
+                .None => {
+                    all_int = false
+                    // Avoid silently losing precision by promoting >64-bit integer strings to f64.
+                    if is_pure_int_syntax(raw_cell) {
+                        all_float = false
+                    }
+                }
+            }
+        }
+        if all_float {
+            match parse_finite_f64(raw_cell) {
+                .Some(fv) => {
+                    if !has_any {
+                        min_f = fv
+                        max_f = fv
+                    } else {
+                        if fv < min_f { min_f = fv }
+                        if fv > max_f { max_f = fv }
+                    }
+                    sum_f += fv
+                    if !std.f64.is_finite(sum_f) {
+                        all_float = false
+                    }
+                }
+                .None => {
+                    all_float = false
+                }
+            }
+        }
+        has_any = true
+    }
+
+    if !has_any {
+        return ColumnStats {
+            name: col_name.clone(),
+            inferred_type: "null",
+            count,
+            nulls,
+            min_value: "",
+            max_value: "",
+            sum_value: .None,
+        }
+    }
+    if all_int {
+        return ColumnStats {
+            name: col_name.clone(),
+            inferred_type: "int64",
+            count,
+            nulls,
+            min_value: "${min_i}",
+            max_value: "${max_i}",
+            sum_value: .Some(i128_decimal_str(sum_i)),
+        }
+    }
+    if all_float {
+        return ColumnStats {
+            name: col_name.clone(),
+            inferred_type: "float64",
+            count,
+            nulls,
+            min_value: "${min_f}",
+            max_value: "${max_f}",
+            sum_value: .Some("${sum_f}"),
+        }
+    }
+    ColumnStats {
+        name: col_name.clone(),
+        inferred_type: "text",
+        count,
+        nulls,
+        min_value: truncate_utf8(min_s, ds.budget.max_cell_bytes),
+        max_value: truncate_utf8(max_s, ds.budget.max_cell_bytes),
+        sum_value: .None,
+    }
+}
+
+pub fn CsvDataset.query(
+    ds: CsvDataset,
+    pred_opt: Option<QueryPredicate>,
+    sum_col_opt: Option<str>,
+    requested_cols: [str],
+    offset: u64,
+    limit: u64,
+) -> QueryResult fails { BloodTableError } {
+    let (proj_idxs, proj_names) = resolve_csv_projection(ds, requested_cols)?
+    let pred_idx: Option<u64> = match pred_opt {
+        .Some(p) => .Some(csv_col_index(ds, p.column)?),
+        .None => .None,
+    }
+    let sum_idx: Option<u64> = match sum_col_opt {
+        .Some(sc) => .Some(csv_col_index(ds, sc)?),
+        .None => .None,
+    }
+
+    let cur = csv.Cursor.new(ds.data_start, 1u64)
+    let rec = csv.OwnedRecord.new()
+    let bytes = ds.data.view_of()
+    let matched = 0u64
+    let rows: Vec<Vec<str>> = []
+    let sum_all_int = true
+    let sum_all_float = true
+    let sum_has_any = false
+    let sum_i = parquet.I128.zero()
+    let sum_f = 0.0
+
+    while true {
+        let nxt = cur.next_record(bytes, ds.opts, mut rec) catch {
+            e => fail bt_err(.Corrupt, "CSV query scan error in '${ds.path}': ${e}")
+        }
+        if nxt is .None {
+            break
+        }
+        let passes = true
+        if pred_opt is .Some(p) && pred_idx is .Some(pi) {
+            let cell = if pi < rec.len() { bytes_to_lossy_str(rec.field(pi)) } else { "" }
+            passes = eval_cell_predicate(cell, p.op, p.value)
+        }
+        if !passes {
+            continue
+        }
+        if sum_idx is .Some(si) && si < rec.len() {
+            let scell = bytes_to_lossy_str(rec.field(si))
+            if !scell.is_empty() {
+                sum_has_any = true
+                if sum_all_int {
+                    let pv: Option<i64> = try std.num.parse_i64(scell)
+                    match pv {
+                        .Some(v) => sum_i.add_i64(v),
+                        .None => sum_all_int = false,
+                    }
+                }
+                if sum_all_float {
+                    match parse_finite_f64(scell) {
+                        .Some(fv) => {
+                            sum_f += fv
+                            if !std.f64.is_finite(sum_f) {
+                                sum_all_float = false
+                            }
+                        }
+                        .None => sum_all_float = false,
+                    }
+                }
+            }
+        }
+        if matched >= offset && rows.len() < limit {
+            let out_row: Vec<str> = []
+            for ci in proj_idxs {
+                let c = if ci < rec.len() {
+                    format_csv_cell(rec.field(ci), ds.budget.max_cell_bytes)
+                } else {
+                    ""
+                }
+                out_row.push(c)
+            }
+            rows.push(out_row)
+        }
+        matched += 1u64
+    }
+
+    let sum_val: Option<str> = if sum_idx is .Some(_) && sum_has_any {
+        if sum_all_int {
+            .Some(i128_decimal_str(sum_i))
+        } else if sum_all_float {
+            .Some("${sum_f}")
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    QueryResult {
+        format: ds.format,
+        table_name: "data",
+        matched_count: matched,
+        slice: RowSlice {
+            table_name: "data",
+            columns: proj_names,
+            rows,
+            offset,
+            limit,
+            total_rows: .Some(matched),
+            truncated: offset + rows.len() < matched,
+        },
+        sum_column: match sum_col_opt { .Some(s) => .Some(s.clone()), .None => .None },
+        sum_value: sum_val,
+        note: "",
+    }
+}

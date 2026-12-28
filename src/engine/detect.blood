@@ -1,0 +1,67 @@
+namespace bloodtable
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.into_str_lossy()
+}
+
+priv fn starts_with_bytes(data: [u8], needle: [u8]) -> bool {
+    if data.len() < needle.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if data[i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Detects DatasetFormat using magic bytes first, refusing corrupt structured extensions.
+pub fn detect_format(path: str, head: [u8]) -> DatasetFormat fails { BloodTableError } {
+    if starts_with_bytes(head, b"SQLite format 3\0") {
+        return .Sqlite
+    }
+    if starts_with_bytes(head, b"PAR1") {
+        return .Parquet
+    }
+    if starts_with_bytes(head, b"ARROW1\0\0") {
+        return .ArrowFile
+    }
+    if head.len() >= 8u64
+        && head[0] == 255u8
+        && head[1] == 255u8
+        && head[2] == 255u8
+        && head[3] == 255u8
+    {
+        return .ArrowStream
+    }
+
+    let lower = ascii_lower_str(path)
+    // Corrupt files carrying structured container extensions must route to strict decoders
+    // or fail closed here, never silently degrade to CSV.
+    if lower.ends_with(".parquet") || lower.ends_with(".pq") {
+        fail bt_err(.Corrupt, "file has Parquet extension but missing PAR1 magic header: ${path}")
+    }
+    if lower.ends_with(".sqlite") || lower.ends_with(".sqlite3") || lower.ends_with(".db") {
+        fail bt_err(.Corrupt, "file has SQLite extension but missing SQLite format 3 header: ${path}")
+    }
+    if lower.ends_with(".feather") || lower.ends_with(".arrow") {
+        fail bt_err(.Corrupt, "file has Arrow/Feather extension but missing ARROW1 or IPC stream magic: ${path}")
+    }
+    if lower.ends_with(".ipc") {
+        fail bt_err(.Corrupt, "file has IPC extension but missing ARROW1 or stream continuation magic: ${path}")
+    }
+    if lower.ends_with(".tsv") || lower.ends_with(".tab") {
+        return .Tsv
+    }
+    .Csv
+}

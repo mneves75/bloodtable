@@ -1,0 +1,8 @@
+namespace bloodtable
+
+test "parquet corrupt bytes fail closed with typed error" {
+    let bad = try parquet_inspect_bytes("corrupt.parquet", b"PAR1truncated")
+    assert bad is .Err(_)
+    let bad_q = try parquet_filter_sum_bytes("corrupt.parquet", b"PAR1truncated", .None, .Some("id"))
+    assert bad_q is .Err(_)
+}

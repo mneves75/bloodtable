@@ -1,0 +1,183 @@
+namespace bloodtable
+
+/// Detected container representation for a local Dataset.
+@derive(Copy, Eq, Show)
+pub enum DatasetFormat {
+    Csv
+    Tsv
+    Sqlite
+    ArrowFile
+    ArrowStream
+    Parquet
+}
+
+pub fn DatasetFormat.label(f: DatasetFormat) -> str {
+    match f {
+        .Csv => "csv",
+        .Tsv => "tsv",
+        .Sqlite => "sqlite",
+        .ArrowFile => "arrow_file",
+        .ArrowStream => "arrow_stream",
+        .Parquet => "parquet",
+    }
+}
+
+/// Typed category for fail-closed BloodTable errors.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Io
+    NotFound
+    Security
+    Budget
+    Corrupt
+    Unsupported
+    InvalidQuery
+    InvalidArgs
+}
+
+pub fn ErrorKind.label(k: ErrorKind) -> str {
+    match k {
+        .Io => "io",
+        .NotFound => "not_found",
+        .Security => "security",
+        .Budget => "budget",
+        .Corrupt => "corrupt",
+        .Unsupported => "unsupported",
+        .InvalidQuery => "invalid_query",
+        .InvalidArgs => "invalid_args",
+    }
+}
+
+/// Unified typed error raised across engine, CLI, MCP, and GUI seams.
+@derive(Eq, Show)
+pub struct BloodTableError {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+pub fn bt_err(kind: ErrorKind, message: str) -> BloodTableError {
+    BloodTableError { kind, message: message.clone() }
+}
+
+/// Aggregate resource limits enforced across untrusted local files and queries.
+@derive(Copy, Eq, Show)
+pub struct SafetyBudget {
+    pub max_file_bytes: u64 = 268435456u64
+    pub hard_max_file_bytes: u64 = 536870912u64
+    pub max_rows_cli: u64 = 1000u64
+    pub max_rows_mcp: u64 = 200u64
+    pub max_sql_time_ms: u64 = 5000u64
+    pub max_mcp_message_bytes: u64 = 4194304u64
+    pub max_mcp_response_bytes: u64 = 524288u64
+    pub max_cell_bytes: u64 = 4096u64
+    pub max_arrow_message_bytes: u64 = 67108864u64
+    pub max_arrow_decompressed_bytes: u64 = 268435456u64
+}
+
+pub fn SafetyBudget.default() -> SafetyBudget {
+    SafetyBudget {}
+}
+
+/// Schema descriptor for a single column of a Table Target.
+@derive(Eq, Show)
+pub struct ColumnInfo {
+    pub name: str
+    pub type_label: str
+    pub nullable: bool
+}
+
+/// Summary of one table or view inside a multi-table Dataset (SQLite).
+@derive(Eq, Show)
+pub struct TableSummary {
+    pub name: str
+    pub kind: str
+    pub row_count: Option<u64> = .None
+}
+
+/// High-level metadata returned by `inspect_dataset`.
+@derive(Eq, Show)
+pub struct DatasetInfo {
+    pub path: str
+    pub format: DatasetFormat
+    pub byte_len: u64
+    pub table_name: str
+    pub tables: Vec<TableSummary>
+    pub row_count: Option<u64>
+    pub batch_count: u64
+    pub row_group_count: u64
+    pub columns: Vec<ColumnInfo>
+    pub note: str
+}
+
+/// Bounded window of formatted rows returned by `sample_rows` or `query_dataset`.
+@derive(Eq, Show)
+pub struct RowSlice {
+    pub table_name: str
+    pub columns: Vec<str>
+    pub rows: Vec<Vec<str>>
+    pub offset: u64
+    pub limit: u64
+    pub total_rows: Option<u64>
+    pub truncated: bool
+}
+
+/// Exact or bounded statistics for one column of a Table Target.
+@derive(Eq, Show)
+pub struct ColumnStats {
+    pub name: str
+    pub inferred_type: str
+    pub count: u64
+    pub nulls: u64
+    pub min_value: str
+    pub max_value: str
+    pub sum_value: Option<str>
+}
+
+/// Comparison operator for structured row/filter-sum queries.
+@derive(Copy, Eq, Show)
+pub enum QueryOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+pub fn QueryOp.symbol(op: QueryOp) -> str {
+    match op {
+        .Eq => "==",
+        .Ne => "!=",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+    }
+}
+
+/// Parsed comparison predicate (`column op value`).
+@derive(Eq, Show)
+pub struct QueryPredicate {
+    pub column: str
+    pub op: QueryOp
+    pub value: str
+}
+
+/// Unified result returned by `query_dataset`.
+@derive(Eq, Show)
+pub struct QueryResult {
+    pub format: DatasetFormat
+    pub table_name: str
+    pub matched_count: u64
+    pub slice: RowSlice
+    pub sum_column: Option<str>
+    pub sum_value: Option<str>
+    pub note: str
+}
+
+/// Formats a `parquet.I128` as a decimal string.
+pub fn i128_decimal_str(v: parquet.I128) -> str {
+    let b = std.bytes.Bytes.new()
+    v.push_decimal(mut b)
+    b.into_str_lossy()
+}

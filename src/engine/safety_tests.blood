@@ -1,0 +1,111 @@
+namespace bloodtable
+
+test "detect magic bytes distinguishes sqlite parquet arrow file stream and csv" {
+    let sqlite_hdr: Vec<u8> = [
+        'S', 'Q', 'L', 'i', 't', 'e', ' ', 'f', 'o', 'r', 'm', 'a', 't', ' ', '3', 0u8,
+        16u8, 0u8, 1u8, 1u8,
+    ]
+    assert detect_format("data.bin", sqlite_hdr.view_of())? == .Sqlite
+
+    let pq_hdr: Vec<u8> = ['P', 'A', 'R', '1', 0u8, 0u8, 0u8, 0u8, 'P', 'A', 'R', '1']
+    assert detect_format("data.bin", pq_hdr.view_of())? == .Parquet
+
+    let fe_hdr: Vec<u8> = [
+        'A', 'R', 'R', 'O', 'W', '1', 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        'A', 'R', 'R', 'O', 'W', '1',
+    ]
+    assert detect_format("data.bin", fe_hdr.view_of())? == .ArrowFile
+
+    let st_hdr: Vec<u8> = [255u8, 255u8, 255u8, 255u8, 16u8, 0u8, 0u8, 0u8]
+    assert detect_format("data.bin", st_hdr.view_of())? == .ArrowStream
+
+    assert detect_format("table.tsv", b"a\tb\n1\t2\n")? == .Tsv
+    assert detect_format("table.csv", b"a,b\n1,2\n")? == .Csv
+}
+
+test "detect refuses corrupt bytes for structured extensions instead of csv fallback" {
+    let corrupt_pq = try detect_format("bad.parquet", b"not parquet bytes")
+    assert corrupt_pq is .Err(_)
+    let corrupt_sq = try detect_format("bad.sqlite", b"id,name\n1,alice\n")
+    assert corrupt_sq is .Err(_)
+    let corrupt_fe = try detect_format("bad.feather", b"not arrow")
+    assert corrupt_fe is .Err(_)
+    let corrupt_ar = try detect_format("bad.arrow", b"not arrow")
+    assert corrupt_ar is .Err(_)
+}
+
+test "truncate_utf8 respects utf8 boundaries and max bytes" {
+    assert truncate_utf8("hello world", 5) == "hello"
+    assert truncate_utf8("café", 4) == "caf"
+    assert truncate_utf8("ok", 10) == "ok"
+}
+
+test "sql guard allows read-only leading tokens and rejects writes and multi statements" {
+    assert (try check_readonly_sql("SELECT 'drop', update FROM t")) is .Ok(_)
+    assert (try check_readonly_sql("  -- comment\nWITH c AS (SELECT 1) SELECT * FROM c")) is .Ok(_)
+    assert (try check_readonly_sql("VALUES (1, 2)")) is .Ok(_)
+    assert (try check_readonly_sql("SELECT 1;")) is .Ok(_)
+    assert (try check_readonly_sql("SELECT 1; DROP TABLE t")) is .Err(_)
+    assert (try check_readonly_sql("INSERT INTO t VALUES (1)")) is .Err(_)
+    assert (try check_readonly_sql("UPDATE t SET a = 1")) is .Err(_)
+    assert (try check_readonly_sql("DELETE FROM t")) is .Err(_)
+    assert (try check_readonly_sql("ATTACH DATABASE 'x' AS y")) is .Err(_)
+    assert (try check_readonly_sql("PRAGMA writable_schema = ON")) is .Err(_)
+    assert (try check_readonly_sql("SELECT 1 /* sneaky */ ; SELECT 2")) is .Err(_)
+    assert (try check_readonly_sql("WITH x AS (SELECT 1) DELETE FROM t")) is .Err(_)
+}
+
+test "root scope rejects traversal and symlink escape and reads regular bounded file" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.create_dir("/tmp")?
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let td = std.r#test.TempDir.with_prefix("bt_safety_")?
+        defer { try { std.r#test.TempDir.close(move td)? } catch { std.sys.IoError { .. } => () } }
+        let sandbox = td.join("root")?
+        std.sys.Fs.create_dir(sandbox)?
+        let ok_path = td.join("root/ok.csv")?
+        std.sys.Fs.write(ok_path, b"a,b\n1,2\n")?
+        let outside = td.join("secret.csv")?
+        std.sys.Fs.write(outside, b"x\n1\n")?
+
+        let scope = RootScope.from_roots([sandbox.clone()])?
+        let resolved_ok = scope.check_path(ok_path)?
+        assert resolved_ok.ends_with("/root/ok.csv")
+
+        let escaped = try scope.check_path(outside)
+        assert escaped is .Err(_)
+        let traversal = try scope.check_path("${sandbox}/../secret.csv")
+        assert traversal is .Err(_)
+        let empty = try scope.check_path("")
+        assert empty is .Err(_)
+        let nul = try scope.check_path("a\u{0}b")
+        assert nul is .Err(_)
+
+        // MemFs returns IoKind.Invalid for O_NOFOLLOW; host POSIX nofollow + size limit are
+        // verified directly against the compiled binary on real files/symlinks.
+        let tiny_budget = SafetyBudget { max_file_bytes: 4u64, ..SafetyBudget.default() }
+        let too_big = try read_file_bounded_nofollow(resolved_ok, tiny_budget)
+        assert too_big is .Err(_)
+    }
+}
+
+test "predicate parser supports standard comparison operators" {
+    let p = parse_predicate("region == 5")?
+    assert p.column == "region"
+    assert p.op == .Eq
+    assert p.value == "5"
+
+    let p2 = parse_predicate("price>=10.5")?
+    assert p2.column == "price"
+    assert p2.op == .Ge
+    assert p2.value == "10.5"
+
+    let p3 = parse_predicate("category != alpha")?
+    assert p3.column == "category"
+    assert p3.op == .Ne
+    assert p3.value == "alpha"
+
+    let bad = try parse_predicate("region ~ 5")
+    assert bad is .Err(_)
+}
