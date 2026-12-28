@@ -379,68 +379,11 @@ pub fn sqlite_sample_rows(
     }
 }
 
-priv fn sqlite_column_stats_on(
-    mut db: bsqlite.Database,
-    active: str,
-    cols: [ColumnInfo],
-    col_name: str,
-    budget: SafetyBudget,
-) -> ColumnStats needs { std.sys.Fs } fails { BloodTableError } {
-    let col_type = ""
-    let found = false
-    for c in cols {
-        if c.name == col_name {
-            found = true
-            col_type = c.type_label.clone()
-            break
-        }
-    }
-    if !found {
-        fail bt_err(.InvalidQuery, "unknown column '${col_name}' in table '${active}'")
-    }
-    let qcol = quote_sqlite_ident(col_name)
-    let qtbl = quote_sqlite_ident(active)
-    let sql = "SELECT COUNT(*), COUNT(*) - COUNT(${qcol}), MIN(${qcol}), MAX(${qcol}), SUM(CASE WHEN typeof(${qcol}) IN ('integer','real') THEN ${qcol} ELSE NULL END) FROM ${qtbl}"
-    let slice = step_sqlite_bounded(mut db, sql, active, 0u64, 1u64, budget)?
-    if slice.rows.len() == 0u64 {
-        return ColumnStats { name: col_name.clone(), inferred_type: col_type, count: 0u64, nulls: 0u64, min_value: "", max_value: "", sum_value: .None }
-    }
-    let r = slice.rows[0]
-    let count = std.num.parse_u64(r[0]) catch {
-        _ => fail bt_err(.Corrupt, "invalid SQLite stats count '${r[0]}' for column '${col_name}'")
-    }
-    let nulls = std.num.parse_u64(r[1]) catch {
-        _ => fail bt_err(.Corrupt, "invalid SQLite stats null count '${r[1]}' for column '${col_name}'")
-    }
-    let sum_opt: Option<str> = if r[4].is_empty() { .None } else { .Some(r[4].clone()) }
-    ColumnStats {
-        name: col_name.clone(),
-        inferred_type: col_type,
-        count,
-        nulls,
-        min_value: r[2].clone(),
-        max_value: r[3].clone(),
-        sum_value: sum_opt,
-    }
-}
-
-pub fn sqlite_column_stats(
+/// COUNT is shared across the projection. Each requested column contributes four fields.
+pub fn sqlite_stats(
     resolved_path: str,
     table_opt: Option<str>,
-    col_name: str,
-    budget: SafetyBudget,
-) -> ColumnStats needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
-    let (db, _) = open_sqlite_readonly(resolved_path, budget)?
-    defer bsqlite.Database.close(move db)
-    let tables = list_sqlite_targets(mut db)?
-    let (active, _) = resolve_sqlite_table(tables.view_of(), table_opt, resolved_path)?
-    let cols = read_sqlite_columns(mut db, active)?
-    sqlite_column_stats_on(mut db, active, cols.view_of(), col_name, budget)?
-}
-
-pub fn sqlite_all_column_stats(
-    resolved_path: str,
-    table_opt: Option<str>,
+    column: Option<str>,
     budget: SafetyBudget,
 ) -> Vec<ColumnStats> needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
     let (db, _) = open_sqlite_readonly(resolved_path, budget)?
@@ -448,11 +391,54 @@ pub fn sqlite_all_column_stats(
     let tables = list_sqlite_targets(mut db)?
     let (active, _) = resolve_sqlite_table(tables.view_of(), table_opt, resolved_path)?
     let cols = read_sqlite_columns(mut db, active)?
+    let first = 0u64
+    let end = cols.len()
+    if column is .Some(name) {
+        while first < end && cols[first].name != name { first += 1u64 }
+        if first == end { fail bt_err(.InvalidQuery, "unknown column '${name}' in table '${active}'") }
+        end = first + 1u64
+    }
+    if budget.max_sqlite_columns < 5u32 { fail bt_err(.Budget, "SQLite stats require five result columns") }
+    let width = (budget.max_sqlite_columns.to_u64() - 1u64) / 4u64
     let out: Vec<ColumnStats> = []
-    for c in cols {
-        out.push(sqlite_column_stats_on(mut db, active, cols.view_of(), c.name, budget)?)
+    let remaining = budget.max_result_bytes
+    while first < end {
+        let next = std.num.min(first + width, end)
+        let sql = std.bytes.Bytes.new()
+        sql.push_str("SELECT COUNT(*)")
+        for i in first..next {
+            let c = quote_sqlite_ident(cols[i].name)
+            sql.push_str(", COUNT(*) - COUNT(${c}), MIN(${c}), MAX(${c}), SUM(CASE WHEN typeof(${c}) IN ('integer','real') THEN ${c} ELSE NULL END)")
+        }
+        sql.push_str(" FROM ${quote_sqlite_ident(active)}")
+        let result = step_sqlite_bounded(mut db, sql.into_str_lossy(), active, 0u64, 1u64, budget)?
+        if result.rows.len() != 1u64 || result.rows[0].len() != 1u64 + (next - first) * 4u64 {
+            fail bt_err(.Corrupt, "incomplete SQLite statistics")
+        }
+        let row = result.rows[0]
+        let count = std.num.parse_u64(row[0]) catch { _ => fail bt_err(.Corrupt, "invalid SQLite row count") }
+        for i in first..next {
+            let j = 1u64 + (i - first) * 4u64
+            let nulls = std.num.parse_u64(row[j]) catch { _ => fail bt_err(.Corrupt, "invalid SQLite null count") }
+            let size = cols[i].name.len() + row[j + 1u64].len() + row[j + 2u64].len() + row[j + 3u64].len()
+            if size > remaining { fail bt_err(.Budget, "SQLite statistics exceed max_result_bytes") }
+            remaining -= size
+            out.push(ColumnStats {
+                name: cols[i].name.clone(), inferred_type: cols[i].type_label.clone(),
+                count, nulls, min_value: row[j + 1u64].clone(), max_value: row[j + 2u64].clone(),
+                sum_value: if row[j + 3u64].is_empty() { .None } else { .Some(row[j + 3u64].clone()) },
+            })
+        }
+        first = next
     }
     out
+}
+
+pub fn sqlite_column_stats(
+    path: str, table: Option<str>, name: str, budget: SafetyBudget,
+) -> ColumnStats needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let result = sqlite_stats(path, table, .Some(name.clone()), budget)?
+    result.pop() catch { _ => fail bt_err(.Corrupt, "missing SQLite statistics") }
 }
 
 priv fn sqlite_op_sql(op: QueryOp) -> str {

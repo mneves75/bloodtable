@@ -10,7 +10,7 @@ pub fn CsvDataset.open_bytes(
     let buf = std.bytes.Bytes.with_capacity(src.len())
     buf.push_bytes(src)
     let owned = std.bytes.Bytes.into_vec(move buf)
-    CsvDataset.from_owned(path, move owned, format, budget, sip_key, src.len(), 0i64)?
+    CsvDataset.from_owned(path, move owned, format, budget, sip_key)?
 }
 
 test "csv sparse index handles quoted embedded newlines and bounded paging" {

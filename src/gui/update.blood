@@ -38,7 +38,7 @@ priv fn gui_compute_stats(s: GuiState) -> Vec<ColumnStats> needs { std.sys.Fs, s
     if s.col_offset == 0u64 && end == gui_column_count(s) {
         if s.data is .Sqlite {
             let path = s.scope.check_path(s.path)?
-            return sqlite_all_column_stats(path, .Some(s.base_info.table_name.clone()), s.budget)?
+            return sqlite_stats(path, .Some(s.base_info.table_name.clone()), .None, s.budget)?
         }
         if s.data is .Arrow { bytes, .. } {
             return arrow_all_column_stats_bytes(s.path, bytes.view_of(), s.base_info.format, s.budget)?

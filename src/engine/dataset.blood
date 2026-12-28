@@ -30,7 +30,7 @@ priv fn csv_cache_ensure(
     let raw = read_snapshot(fd, st, budget)?
     let data = std.bytes.Bytes.into_vec(move raw)
     let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
-    let ds = CsvDataset.from_owned(resolved, move data, fmt, budget, key, st.len, st.modified.ns)?
+    let ds = CsvDataset.from_owned(resolved, move data, fmt, budget, key)?
     if checked_stat(fd, budget)? != st {
         fail bt_err(.Io, "file changed while indexing")
     }
@@ -143,13 +143,7 @@ pub fn engine_column_stats_cached(
             }
             (fmt, out)
         }
-        .Sqlite => {
-            let out: Vec<ColumnStats> = match col_opt {
-                .Some(cn) => [sqlite_column_stats(resolved, table_opt, cn, budget)?],
-                .None => sqlite_all_column_stats(resolved, table_opt, budget)?,
-            }
-            (fmt, out)
-        }
+        .Sqlite => (fmt, sqlite_stats(resolved, table_opt, col_opt, budget)?),
         .ArrowFile | .ArrowStream => {
             let raw = read_file_bounded_nofollow(resolved, budget)?
             let out: Vec<ColumnStats> = match col_opt {

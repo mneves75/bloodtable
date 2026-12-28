@@ -14,8 +14,6 @@ pub struct CsvDataset {
     pub columns: Vec<ColumnInfo>
     pub col_map: std.SecureMap<str, u64>
     pub budget: SafetyBudget
-    pub file_len: u64
-    pub modified_ns: i64
 }
 
 priv fn csv_opts_for(fmt: DatasetFormat) -> csv.Options {
@@ -31,7 +29,7 @@ priv fn bytes_to_lossy_str(b: [u8]) -> str {
 
 priv fn format_csv_cell(raw: [u8], max_bytes: u64) -> str {
     let s = bytes_to_lossy_str(raw)
-    truncate_utf8(s, max_bytes)
+    if s.len() <= max_bytes { s } else { truncate_utf8(s, max_bytes) }
 }
 
 priv fn csv_col_index(ds: CsvDataset, name: str) -> u64 fails { BloodTableError } {
@@ -68,10 +66,8 @@ pub fn CsvDataset.from_owned(
     format: DatasetFormat,
     budget: SafetyBudget,
     sip_key: std.crypto.SipKey,
-    file_len: u64,
-    modified_ns: i64,
 ) -> CsvDataset fails { BloodTableError } {
-    let opts = csv_opts_for(format)
+    let opts = csv.Options { track_lines: false, ..csv_opts_for(format) }
     let bytes = data.view_of()
     let bom = csv.bom_len(bytes)
     let cur = csv.Cursor.new(bom, 1u64)
@@ -123,8 +119,6 @@ pub fn CsvDataset.from_owned(
         columns,
         col_map,
         budget,
-        file_len,
-        modified_ns,
     }
 }
 
@@ -137,7 +131,7 @@ pub fn CsvDataset.info(ds: CsvDataset) -> DatasetInfo {
     DatasetInfo {
         path: ds.path.clone(),
         format: ds.format,
-        byte_len: ds.file_len,
+        byte_len: ds.data.len(),
         table_name: "data",
         tables: tbls,
         row_count: .Some(ds.row_count),
@@ -146,6 +140,23 @@ pub fn CsvDataset.info(ds: CsvDataset) -> DatasetInfo {
         columns: cols,
         note: "",
     }
+}
+
+priv fn csv_project_row(
+    rec: csv.OwnedRecord,
+    indices: [u64],
+    budget: SafetyBudget,
+    mut remaining: u64,
+) -> Vec<str> fails { BloodTableError } {
+    let row: Vec<str> = []
+    for i in indices {
+        let cell = if i < rec.len() { format_csv_cell(rec.field(i), budget.max_cell_bytes) } else { "" }
+        let size = cell.len() + 4u64
+        if size > remaining { fail bt_err(.Budget, "CSV page exceeds max_result_bytes; narrow columns or limit") }
+        remaining -= size
+        row.push(cell)
+    }
+    row
 }
 
 priv fn csv_cursor_at_row(ds: CsvDataset, row_idx: u64) -> csv.Cursor fails { BloodTableError } {
@@ -194,25 +205,13 @@ pub fn CsvDataset.sample_rows(
     let cur = csv_cursor_at_row(ds, offset)?
     let rec = csv.OwnedRecord.new()
     let bytes = ds.data.view_of()
-    let fetched = 0u64
-    while fetched < limit {
+    let remaining = ds.budget.max_result_bytes
+    while rows.len() < limit {
         let nxt = cur.next_record(bytes, ds.opts, mut rec) catch {
             e => fail bt_err(.Corrupt, "CSV row decode error in '${ds.path}': ${e}")
         }
-        if nxt is .None {
-            break
-        }
-        let row: Vec<str> = []
-        for ci in idxs {
-            let cell = if ci < rec.len() {
-                format_csv_cell(rec.field(ci), ds.budget.max_cell_bytes)
-            } else {
-                ""
-            }
-            row.push(cell)
-        }
-        rows.push(row)
-        fetched += 1u64
+        if nxt is .None { break }
+        rows.push(csv_project_row(rec, idxs.view_of(), ds.budget, mut remaining)?)
     }
     let truncated = offset + rows.len() < ds.row_count
     RowSlice {
@@ -423,7 +422,18 @@ pub fn CsvDataset.query(
     offset: u64,
     limit: u64,
 ) -> QueryResult fails { BloodTableError } {
+    if pred_opt is .None && sum_col_opt is .None {
+        return QueryResult {
+            format: ds.format, table_name: "data", matched_count: ds.row_count,
+            slice: ds.sample_rows(offset, limit, requested_cols)?,
+            sum_column: .None, sum_value: .None, note: "",
+        }
+    }
     let (proj_idxs, proj_names) = resolve_csv_projection(ds, requested_cols)?
+    let int_target: Option<i64> = match pred_opt {
+        .Some(p) => if !p.quoted && is_pure_int_syntax(p.value) { try std.num.parse_i64(p.value) } else { .None },
+        .None => .None,
+    }
     let pred_idx: Option<u64> = match pred_opt {
         .Some(p) => .Some(csv_col_index(ds, p.column)?),
         .None => .None,
@@ -438,11 +448,8 @@ pub fn CsvDataset.query(
     let bytes = ds.data.view_of()
     let matched = 0u64
     let rows: Vec<Vec<str>> = []
-    let sum_all_int = true
-    let sum_all_float = true
-    let sum_has_any = false
-    let sum_i = parquet.I128.zero()
-    let sum_f = 0.0
+    let total = CsvStats { sum_i: parquet.I128.zero() }
+    let remaining = ds.budget.max_result_bytes
 
     while true {
         let nxt = cur.next_record(bytes, ds.opts, mut rec) catch {
@@ -451,70 +458,27 @@ pub fn CsvDataset.query(
         if nxt is .None {
             break
         }
-        let passes = true
         if pred_opt is .Some(p) && pred_idx is .Some(pi) {
-            let cell = if pi < rec.len() { bytes_to_lossy_str(rec.field(pi)) } else { "" }
-            passes = eval_cell_predicate(cell, p.op, p.value, p.quoted)
-        }
-        if !passes {
-            continue
+            if pi >= rec.len() { continue }
+            let raw = rec.field(pi)
+            let parsed: Option<i64> = if int_target is .Some(_) { try std.num.parse_i64_bytes(raw) } else { .None }
+            if parsed is .Some(v) && int_target is .Some(t) {
+                let ord = if v < t { -1i64 } else if v > t { 1i64 } else { 0i64 }
+                if !cmp_ordering_matches(ord, p.op) { continue }
+            } else if !eval_cell_predicate(bytes_to_lossy_str(raw), p.op, p.value, p.quoted) {
+                continue
+            }
         }
         if sum_idx is .Some(si) && si < rec.len() {
-            let scell = bytes_to_lossy_str(rec.field(si))
-            if !scell.is_empty() {
-                sum_has_any = true
-                let pv: Option<i64> = try std.num.parse_i64(scell)
-                match pv {
-                    .Some(v) => {
-                        if sum_all_int { sum_i.add_i64(v) }
-                    }
-                    .None => {
-                        sum_all_int = false
-                        if is_pure_int_syntax(scell) {
-                            sum_all_float = false
-                        }
-                    }
-                }
-                if sum_all_float {
-                    match parse_finite_f64(scell) {
-                        .Some(fv) => {
-                            sum_f += fv
-                            if !std.f64.is_finite(sum_f) {
-                                sum_all_float = false
-                            }
-                        }
-                        .None => sum_all_float = false,
-                    }
-                }
-            }
+            total.add(rec.field(si))
         }
         if matched >= offset && rows.len() < limit {
-            let out_row: Vec<str> = []
-            for ci in proj_idxs {
-                let c = if ci < rec.len() {
-                    format_csv_cell(rec.field(ci), ds.budget.max_cell_bytes)
-                } else {
-                    ""
-                }
-                out_row.push(c)
-            }
-            rows.push(out_row)
+            rows.push(csv_project_row(rec, proj_idxs.view_of(), ds.budget, mut remaining)?)
         }
         matched += 1u64
     }
 
-    let sum_val: Option<str> = if sum_idx is .Some(_) && sum_has_any {
-        if sum_all_int {
-            .Some(i128_decimal_str(sum_i))
-        } else if sum_all_float {
-            .Some("${sum_f}")
-        } else {
-            .None
-        }
-    } else {
-        .None
-    }
-
+    let sum_val = total.finish("", matched, ds.budget.max_cell_bytes).sum_value
     QueryResult {
         format: ds.format,
         table_name: "data",

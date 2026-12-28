@@ -211,9 +211,8 @@ pub fn gui_load_initial(
         .Csv | .Tsv => {
             let raw = read_file_bounded_nofollow(resolved, budget)?
             let data = std.bytes.Bytes.into_vec(move raw)
-            let st = std.sys.Fs.lstat(resolved) catch { _ => fail bt_err(.Io, "cannot stat '${resolved}'") }
             let key = std.crypto.SipKey.random() catch { e => fail bt_err(.Io, "SipKey error: ${e}") }
-            let ds = CsvDataset.from_owned(resolved, move data, fmt, budget, key, st.len, st.modified.ns)?
+            let ds = CsvDataset.from_owned(resolved, move data, fmt, budget, key)?
             gui_build_state_from_csv(resolved, move ds, scope, budget)?
         }
         .Parquet => {
