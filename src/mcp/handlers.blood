@@ -1,0 +1,121 @@
+namespace bloodtable
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InspectArgs {
+    pub path: str
+    pub table: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SampleArgs {
+    pub path: str
+    pub table: Option<str> = .None
+    pub offset: Option<u64> = .None
+    pub limit: Option<u64> = .None
+    pub columns: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct StatsArgs {
+    pub path: str
+    pub table: Option<str> = .None
+    pub column: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct QueryArgs {
+    pub path: str
+    pub table: Option<str> = .None
+    pub where_expr: Option<str> = .None
+    pub sum_column: Option<str> = .None
+    pub sql: Option<str> = .None
+    pub columns: Option<Vec<str>> = .None
+    pub offset: Option<u64> = .None
+    pub limit: Option<u64> = .None
+}
+
+priv fn bounded_mcp_text(text: str, max_bytes: u64) -> mcp.Tool.Result {
+    if text.len() > max_bytes {
+        return mcp.Tool.Result.error("response (${text.len()} bytes) exceeded max_mcp_response_bytes (${max_bytes}); narrow --limit or --columns")
+    }
+    mcp.Tool.Result.text(text.clone())
+}
+
+pub fn handle_mcp_tool(
+    name: str,
+    call: mcp.Tool.Call,
+    scope: RootScope,
+    budget: SafetyBudget,
+    mut cache: CsvCache,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Random } {
+    if name == "inspect_dataset" {
+        let args = call.decode<InspectArgs>() catch {
+            bad => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}")
+        }
+        let info = engine_inspect_cached(args.path, args.table, scope, budget, mut cache) catch {
+            BloodTableError { kind, message } => return mcp.Tool.Result.error("[${ErrorKind.label(kind)}] ${message}")
+        }
+        return bounded_mcp_text(format_info_json(info), budget.max_mcp_response_bytes)
+    }
+    if name == "sample_rows" {
+        let args = call.decode<SampleArgs>() catch {
+            bad => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}")
+        }
+        let offset = args.offset ?? 0u64
+        let limit = args.limit ?? 50u64
+        if limit == 0u64 || limit > budget.max_rows_mcp {
+            return mcp.Tool.Result.error("[invalid_args] limit must be in 1..=${budget.max_rows_mcp}")
+        }
+        let cols: Vec<str> = match args.columns {
+            .Some(cs) => cs,
+            .None => [],
+        }
+        let res = engine_sample_rows_cached(args.path, args.table, cols.view_of(), offset, limit, scope, budget, mut cache) catch {
+            BloodTableError { kind, message } => return mcp.Tool.Result.error("[${ErrorKind.label(kind)}] ${message}")
+        }
+        let (dfmt, slice) = move res
+        return bounded_mcp_text(format_row_slice_json(DatasetFormat.label(dfmt), slice), budget.max_mcp_response_bytes)
+    }
+    if name == "column_stats" {
+        let args = call.decode<StatsArgs>() catch {
+            bad => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}")
+        }
+        let res = engine_column_stats_cached(args.path, args.table, args.column, scope, budget, mut cache) catch {
+            BloodTableError { kind, message } => return mcp.Tool.Result.error("[${ErrorKind.label(kind)}] ${message}")
+        }
+        let (dfmt, stats) = move res
+        return bounded_mcp_text(format_stats_json(DatasetFormat.label(dfmt), stats.view_of()), budget.max_mcp_response_bytes)
+    }
+    if name == "query_dataset" {
+        let args = call.decode<QueryArgs>() catch {
+            bad => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}")
+        }
+        let offset = args.offset ?? 0u64
+        let limit = args.limit ?? 50u64
+        if limit == 0u64 || limit > budget.max_rows_mcp {
+            return mcp.Tool.Result.error("[invalid_args] limit must be in 1..=${budget.max_rows_mcp}")
+        }
+        let pred: Option<QueryPredicate> = match args.where_expr {
+            .Some(w) => {
+                let p = parse_predicate(w) catch {
+                    BloodTableError { kind, message } => return mcp.Tool.Result.error("[${ErrorKind.label(kind)}] ${message}")
+                }
+                .Some(p)
+            }
+            .None => .None,
+        }
+        let cols: Vec<str> = match args.columns {
+            .Some(cs) => cs,
+            .None => [],
+        }
+        let qres = engine_query_cached(args.path, args.table, args.sql, pred, args.sum_column, cols.view_of(), offset, limit, scope, budget, mut cache) catch {
+            BloodTableError { kind, message } => return mcp.Tool.Result.error("[${ErrorKind.label(kind)}] ${message}")
+        }
+        return bounded_mcp_text(format_query_json(qres), budget.max_mcp_response_bytes)
+    }
+    mcp.Tool.Result.error("unknown tool: ${name}")
+}

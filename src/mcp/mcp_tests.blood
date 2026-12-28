@@ -1,0 +1,24 @@
+namespace bloodtable
+
+test "mcp arg structs deny unknown fields and decode valid inputs" {
+    let ok = std.json.decode<InspectArgs>(r#"{"path":"data.csv"}"#)?
+    assert ok.path == "data.csv"
+    assert ok.table is .None
+
+    let bad = try std.json.decode<InspectArgs>(r#"{"path":"data.csv","extra":1}"#)
+    assert bad is .Err(_)
+
+    let q_ok = std.json.decode<QueryArgs>(r#"{"path":"a.sqlite","where_expr":"x == 1","limit":10}"#)?
+    assert q_ok.limit == .Some(10u64)
+
+    let q_bad = try std.json.decode<QueryArgs>(r#"{"path":"a.sqlite","unknown":true}"#)
+    assert q_bad is .Err(_)
+}
+
+test "bounded_mcp_text rejects oversized payloads" {
+    let ok = bounded_mcp_text("hello", 10u64)
+    assert ok.status is .Ok
+
+    let big = bounded_mcp_text("0123456789ABCDEF", 8u64)
+    assert big.status is .Error
+}

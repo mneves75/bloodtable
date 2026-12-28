@@ -1,0 +1,80 @@
+namespace bloodtable
+
+priv fn build_bloodtable_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let s_inspect = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string"},"table":{"type":"string"}},"required":["path"],"additionalProperties":false}"#,
+    )?
+    let s_sample = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string"},"table":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200},"columns":{"type":"array","items":{"type":"string"}}},"required":["path"],"additionalProperties":false}"#,
+    )?
+    let s_stats = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string"},"table":{"type":"string"},"column":{"type":"string"}},"required":["path"],"additionalProperties":false}"#,
+    )?
+    let s_query = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string"},"table":{"type":"string"},"where_expr":{"type":"string"},"sum_column":{"type":"string"},"sql":{"type":"string"},"columns":{"type":"array","items":{"type":"string"}},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}},"required":["path"],"additionalProperties":false}"#,
+    )?
+    mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: [
+            mcp.Tool.new(
+                "inspect_dataset",
+                "Inspect schema, format, counts, tables/views, batches, or row groups for a local CSV, TSV, SQLite, Arrow/Feather v2, or flat Parquet file. Nested Parquet fails closed (v1.1).",
+                move s_inspect,
+            ),
+            mcp.Tool.new(
+                "sample_rows",
+                "Read a bounded page of rows (limit 1..=200) from CSV, TSV, SQLite, or Arrow/Feather v2. Parquet row-page browsing is planned for v1.1 and fails closed.",
+                move s_sample,
+            ),
+            mcp.Tool.new(
+                "column_stats",
+                "Compute exact column statistics (count, nulls, min, max, sum) for CSV, TSV (full-column exact), SQLite, Arrow/Feather v2, or flat Parquet.",
+                move s_stats,
+            ),
+            mcp.Tool.new(
+                "query_dataset",
+                "Filter CSV/TSV/Arrow/SQLite with where_expr ('col op val') and optional sum_column, run bounded read-only single-statement SQL on SQLite, or run row-group-pruned filter_sum on flat Parquet (requires sum_column).",
+                move s_query,
+            ),
+        ],
+    })?
+}
+
+pub fn run_mcp_server(scope: RootScope, budget: SafetyBudget) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let catalog = build_bloodtable_catalog() catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("mcp catalog error: ${message}")
+            return 1u8
+        }
+    }
+    let cfg = mcp.Session.Config {
+        server: mcp.Implementation { name: "bloodtable", version: VERSION_STR },
+        max_message_bytes: budget.max_mcp_message_bytes,
+    }
+    let session = mcp.Session.new(move cfg, move catalog) catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("mcp session error: ${message}")
+            return 1u8
+        }
+    }
+    let runner = mcp.stdio.Runner.new()
+    let cache = CsvCache.new()
+    while true {
+        let ev = runner.next(mut session) catch {
+            mcp.stdio.Error { message, .. } => {
+                std.sys.Stdio.eprintln("mcp io error: ${message}")
+                return 1u8
+            }
+        }
+        let .Some(event) = ev else { break }
+        match move event {
+            .CallTool { call } => {
+                let name = call.name.clone()
+                let cid = call.id
+                let out = handle_mcp_tool(name, call, scope, budget, mut cache)
+                let _ = session.reply_tool(cid, move out)
+            }
+            _ => ()
+        }
+    }
+    0u8
+}
