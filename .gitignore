@@ -1,0 +1,7 @@
+.scratch/
+out/
+target/
+.blood-cache/
+*.dmg
+*.zip
+.DS_Store
