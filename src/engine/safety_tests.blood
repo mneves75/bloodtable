@@ -59,14 +59,11 @@ test "sql guard allows read-only leading tokens and rejects writes and multi sta
 test "root scope rejects traversal and symlink escape and reads regular bounded file" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Fs.create_dir("/tmp")?
-        std.sys.Env.Test.set("TMPDIR", "/tmp")
-        let td = std.r#test.TempDir.with_prefix("bt_safety_")?
-        defer { try { std.r#test.TempDir.close(move td)? } catch { std.sys.IoError { .. } => () } }
-        let sandbox = td.join("root")?
+        let sandbox = "/tmp/root"
         std.sys.Fs.create_dir(sandbox)?
-        let ok_path = td.join("root/ok.csv")?
+        let ok_path = "/tmp/root/ok.csv"
         std.sys.Fs.write(ok_path, b"a,b\n1,2\n")?
-        let outside = td.join("secret.csv")?
+        let outside = "/tmp/secret.csv"
         std.sys.Fs.write(outside, b"x\n1\n")?
 
         let scope = RootScope.from_roots([sandbox.clone()])?

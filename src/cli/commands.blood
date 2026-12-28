@@ -9,10 +9,11 @@ Usage:
   bloodtable info    <file> [--table T] [--root DIR]... [--max-file-mb N] [--format table|tsv|json]
   bloodtable head    <file> [--table T] [--offset N] [--limit M] [--columns a,b] [--format table|tsv|json]
   bloodtable stats   <file> [--table T] [--column C] [--format table|tsv|json]
-  bloodtable query   <file> [--table T] [--where "col op val"] [--sum COL] [--sql "SELECT ..."]
+  bloodtable query   <file> [--table T] [--where "col op val"] [--sum COL]
                             [--columns a,b] [--offset N] [--limit M] [--format table|tsv|json]
+  bloodtable query   <sqlite> --sql "SELECT ..." [--offset N] [--limit M] [--format table|tsv|json]
   bloodtable open    <file> [--table T] [--root DIR]... [--max-file-mb N]
-  bloodtable mcp            [--root DIR]... [--allow-any-path] [--max-file-mb N]
+  bloodtable mcp            [--root DIR ... | --allow-any-path] [--max-file-mb N]
   bloodtable bench-ui <csv> [--frames N] [--max-file-mb N]
   bloodtable --help | --version
 

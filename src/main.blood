@@ -2,7 +2,12 @@ namespace bloodtable
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
     provide { ui.WindowHost } {
-        let cwd = std.path.resolve(".") catch { _ => "." }
+        let cwd = std.path.resolve(".") catch {
+            e => {
+                std.sys.Stdio.eprintln("error [io]: cannot resolve working directory: ${e}")
+                return 1u8
+            }
+        }
         let args = std.os.args()
         let cmd = parse_cli_args(args.view_of(), cwd) catch {
             BloodTableError { kind, message } => {

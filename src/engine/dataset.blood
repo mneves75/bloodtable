@@ -207,6 +207,7 @@ pub fn engine_query_cached(
     budget: SafetyBudget,
     mut cache: CsvCache,
 ) -> QueryResult needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    check_query_mode(sql_opt, table_opt, pred_opt, sum_col_opt, requested_cols.len() > 0u64)?
     let (resolved, fmt) = resolve_and_detect(raw_path, scope)?
     match fmt {
         .Csv | .Tsv => {

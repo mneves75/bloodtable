@@ -32,7 +32,7 @@ priv fn build_bloodtable_catalog() -> mcp.Catalog fails { mcp.Error } {
             ),
             mcp.Tool.new(
                 "query_dataset",
-                "Filter CSV/TSV/Arrow/SQLite with where_expr ('col op val') and optional sum_column, run bounded read-only single-statement SQL on SQLite, or run row-group-pruned filter_sum on flat Parquet (requires sum_column).",
+                "Filter CSV/TSV/Arrow/SQLite with where_expr ('col op val') and optional sum_column, run bounded read-only single-statement SQL on SQLite (sql excludes table, where_expr, sum_column and columns), or run row-group-pruned filter_sum on flat Parquet (requires sum_column).",
                 move s_query,
             ),
         ],

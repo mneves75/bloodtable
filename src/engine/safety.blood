@@ -323,7 +323,7 @@ pub fn parse_predicate(raw: str) -> QueryPredicate fails { BloodTableError } {
     if trimmed.is_empty() {
         fail bt_err(.InvalidQuery, "predicate must not be empty")
     }
-    let bytes = std.bytes.of_str(trimmed)
+    let bytes: [u8] = trimmed
     let n = bytes.len()
     let i: u64 = 0u64
     while i < n {
@@ -356,6 +356,9 @@ pub fn parse_predicate(raw: str) -> QueryPredicate fails { BloodTableError } {
             let col = trimmed[0..op_start].trim()
             let val_raw = trimmed[op_start + op_len..n].trim()
             let (val, quoted) = strip_matching_quotes(val_raw)
+            if val_raw.is_empty() || (!quoted && (val_raw.starts_with("'") || val_raw.starts_with("\""))) {
+                fail bt_err(.InvalidQuery, "missing value or unmatched quote in predicate")
+            }
             if col.is_empty() {
                 fail bt_err(.InvalidQuery, "missing column name in predicate '${trimmed}'")
             }
@@ -376,4 +379,17 @@ priv fn strip_matching_quotes(s: str) -> (str, bool) {
         }
     }
     (s.clone(), false)
+}
+
+/// Raw SQL owns the table, filter, aggregation and projection.
+pub fn check_query_mode(
+    sql: Option<str>,
+    table: Option<str>,
+    pred: Option<QueryPredicate>,
+    sum: Option<str>,
+    projected: bool,
+) fails { BloodTableError } {
+    if sql is .Some(_) && (table is .Some(_) || pred is .Some(_) || sum is .Some(_) || projected) {
+        fail bt_err(.InvalidArgs, "SQL cannot be combined with table, where, sum or columns")
+    }
 }

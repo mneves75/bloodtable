@@ -29,16 +29,15 @@ priv fn parse_output_format(s: str) -> OutputFormat fails { BloodTableError } {
     fail bt_err(.InvalidArgs, "invalid --format '${s}'; expected table, tsv, or json")
 }
 
-priv fn split_csv_list(raw: str) -> Vec<str> {
+priv fn split_csv_list(raw: str) -> Vec<str> fails { BloodTableError } {
     let out: Vec<str> = []
     if raw.trim().is_empty() {
-        return out
+        fail bt_err(.InvalidArgs, "--columns requires a column name")
     }
     for part in raw.split(",") {
         let p = part.trim()
-        if !p.is_empty() {
-            out.push(p)
-        }
+        if p.is_empty() { fail bt_err(.InvalidArgs, "empty column in --columns") }
+        out.push(p)
     }
     out
 }
@@ -48,6 +47,26 @@ priv fn need_flag_val(args: [str], i: u64, flag: str) -> str fails { BloodTableE
         fail bt_err(.InvalidArgs, "missing value for ${flag}")
     }
     args[i + 1u64].clone()
+}
+
+// Validate presence before parsing values. Explicit defaults still count as options.
+priv fn check_option(cmd: str, flag: str) fails { BloodTableError } {
+    let page = cmd == "head" || cmd == "query"
+    let output = page || cmd == "info" || cmd == "stats"
+    let supported = match flag {
+        "--where" | "--sum" | "--sql" => cmd == "query",
+        "--limit" | "--offset" | "--columns" => page,
+        "--column" => cmd == "stats",
+        "--table" => output || cmd == "open",
+        "--format" => output,
+        "--frames" => cmd == "bench-ui",
+        "--allow-any-path" => cmd == "mcp",
+        _ => true,
+    }
+    if !supported {
+        let hint = if flag == "--where" || flag == "--sum" || flag == "--sql" { " (use 'query')" } else { "" }
+        fail bt_err(.InvalidArgs, "${flag} is invalid with '${cmd}'${hint}")
+    }
 }
 
 pub fn parse_cli_args(args: [str], cwd: str) -> CliCommand needs { std.sys.Fs } fails { BloodTableError } {
@@ -80,6 +99,7 @@ pub fn parse_cli_args(args: [str], cwd: str) -> CliCommand needs { std.sys.Fs } 
     let i = 1u64
     while i < args.len() {
         let a = args[i]
+        if a.starts_with("--") { check_option(cmd, a)? }
         if a == "-h" || a == "--help" {
             return .Help
         } else if a == "--table" {
@@ -89,7 +109,7 @@ pub fn parse_cli_args(args: [str], cwd: str) -> CliCommand needs { std.sys.Fs } 
             column = .Some(need_flag_val(args, i, a)?)
             i += 2u64
         } else if a == "--columns" {
-            columns = split_csv_list(need_flag_val(args, i, a)?)
+            columns = split_csv_list(need_flag_val(args, i, a)?)?
             i += 2u64
         } else if a == "--where" {
             pred = .Some(parse_predicate(need_flag_val(args, i, a)?)?)
@@ -149,28 +169,20 @@ pub fn parse_cli_args(args: [str], cwd: str) -> CliCommand needs { std.sys.Fs } 
     if !is_known {
         fail bt_err(.InvalidArgs, "unknown command '${cmd}'; run 'bloodtable --help'")
     }
-    if allow_any && cmd != "mcp" {
-        fail bt_err(.InvalidArgs, "--allow-any-path is only valid with 'mcp'")
+    if allow_any && roots.len() > 0u64 {
+        fail bt_err(.InvalidArgs, "--root and --allow-any-path are mutually exclusive")
     }
-    if sql is .Some(_) && cmd != "query" {
-        fail bt_err(.InvalidArgs, "--sql is only valid with 'query'")
-    }
+    check_query_mode(sql, table, pred, sum_col, columns.len() > 0u64)?
     if cmd == "mcp" && path is .Some(extra) {
         fail bt_err(.InvalidArgs, "command 'mcp' does not accept a positional path ('${extra}')")
     }
 
     // For CLI file commands, default to unconfined unless --root is explicitly passed.
     // For MCP, default strictly to --root <cwd> unless --allow-any-path is passed.
-    let scope = if cmd == "mcp" {
-        if allow_any {
-            RootScope.any()
-        } else if roots.len() == 0u64 {
-            RootScope.from_roots([cwd.clone()])?
-        } else {
-            RootScope.from_roots(roots.view_of())?
-        }
-    } else if roots.len() > 0u64 {
+    let scope = if roots.len() > 0u64 {
         RootScope.from_roots(roots.view_of())?
+    } else if cmd == "mcp" && !allow_any {
+        RootScope.from_roots([cwd.clone()])?
     } else {
         RootScope.any()
     }
