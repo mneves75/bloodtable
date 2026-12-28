@@ -57,3 +57,113 @@ test "arrow file and stream round-trip inspect sample stats and query" {
     assert format_decimal128_scaled(5u64, 0i64, 2i8) == "0.05"
     assert format_decimal128_scaled(123u64, 0i64, -2i8) == "12300"
 }
+
+test "arrow uint64 stats sum and predicates stay exact in file and stream" {
+    let b = arrow.UInt64Builder.with_capacity(8u64)
+    b.append(2u64)
+    b.append(9223372036854775808u64)
+    b.append(0u64)
+    b.append(18446744073709551615u64)
+    b.append(9223372036854775807u64)
+    b.append(2u64)
+    b.append(18446744073709551615u64)
+    b.append_null()
+    let c_id = b.finish()
+    let schema = arrow.Schema.new([arrow.Field.new("id", .UInt64, true)])
+    let batch = arrow.RecordBatch.new(schema.clone(), [c_id])?
+    let file_bytes = arrow.write_file(schema, [batch.clone()])?
+    let stream_bytes = arrow.write_stream(schema, [batch])?
+    let budget = SafetyBudget.default()
+    let k = std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+
+    for fmt in [DatasetFormat.ArrowFile, DatasetFormat.ArrowStream] {
+        let bytes = if fmt is .ArrowFile { file_bytes.view_of() } else { stream_bytes.view_of() }
+        let info = arrow_inspect_bytes("u.arrow", bytes, fmt, budget)?
+        assert info.row_count == .Some(8u64)
+        assert info.columns[0].type_label == "uint64"
+
+        let st = arrow_column_stats_bytes("u.arrow", bytes, fmt, "id", budget, k)?
+        assert st.count == 8u64
+        assert st.nulls == 1u64
+        assert st.inferred_type == "uint64"
+        assert st.min_value == "0"
+        assert st.max_value == "18446744073709551615"
+        assert st.sum_value == .Some("55340232221128654849")
+
+        let all = arrow_all_column_stats_bytes("u.arrow", bytes, fmt, budget)?
+        assert all.len() == 1u64
+        assert all[0].sum_value == .Some("55340232221128654849")
+
+        let qr = arrow_query_bytes("u.arrow", bytes, fmt, .Some(parse_predicate("id > 2")?), .Some("id"), [], 0u64, 10u64, budget, k)?
+        assert qr.matched_count == 4u64
+        assert qr.sum_value == .Some("55340232221128654845")
+        assert qr.slice.rows.len() == 4u64
+        assert qr.slice.rows[0][0] == "9223372036854775808"
+        assert qr.slice.rows[3][0] == "18446744073709551615"
+
+        let qmax = arrow_query_bytes("u.arrow", bytes, fmt, .Some(parse_predicate("id == 18446744073709551615")?), .None, ["id"], 0u64, 10u64, budget, k)?
+        assert qmax.matched_count == 2u64
+
+        let qge = arrow_query_bytes("u.arrow", bytes, fmt, .Some(parse_predicate("id >= 9223372036854775808")?), .None, [], 0u64, 1u64, budget, k)?
+        assert qge.matched_count == 3u64
+        assert qge.slice.rows.len() == 1u64
+        assert qge.slice.truncated
+
+        let qne = arrow_query_bytes("u.arrow", bytes, fmt, .Some(parse_predicate("id != 2")?), .None, [], 0u64, 10u64, budget, k)?
+        assert qne.matched_count == 5u64
+
+        let qq = arrow_query_bytes("u.arrow", bytes, fmt, .Some(parse_predicate("id == '2'")?), .None, [], 0u64, 10u64, budget, k)?
+        assert qq.matched_count == 2u64
+        assert qq.slice.rows[0][0] == "2"
+
+        let row = arrow_sample_rows_bytes("u.arrow", bytes, fmt, ["id"], 3u64, 1u64, budget, k)?
+        assert row.total_rows == .Some(8u64)
+        assert row.rows[0][0] == "18446744073709551615"
+    }
+}
+
+test "arrow numeric predicates preserve signed text null and oversized policies" {
+    let sb = arrow.Int64Builder.with_capacity(5u64)
+    sb.append(-5i64)
+    sb.append(0i64)
+    sb.append(9223372036854775807i64)
+    sb.append(-5i64)
+    sb.append_null()
+    let c_signed = sb.finish()
+    let c_text = arrow.Array.from_str_options([.Some("7"), .Some("007"), .Some("10"), .Some("18446744073709551615"), .None])?
+    let c_ovf = arrow.Array.from_str_options([.Some("1.5"), .Some("9223372036854775808"), .Some("2"), .Some("3"), .None])?
+    let schema = arrow.Schema.new([
+        arrow.Field.new("s", .Int64, true),
+        arrow.Field.new("t", .Utf8, true),
+        arrow.Field.new("o", .Utf8, true),
+    ])
+    let batch = arrow.RecordBatch.new(schema.clone(), [c_signed, c_text, c_ovf])?
+    let file_bytes = arrow.write_file(schema, [batch])?
+    let budget = SafetyBudget.default()
+    let k = std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+
+    let sst = arrow_column_stats_bytes("c.feather", file_bytes.view_of(), .ArrowFile, "s", budget, k)?
+    assert sst.count == 5u64
+    assert sst.nulls == 1u64
+    assert sst.min_value == "-5"
+    assert sst.max_value == "9223372036854775807"
+    assert sst.sum_value == .Some("9223372036854775797")
+
+    let ost = arrow_column_stats_bytes("c.feather", file_bytes.view_of(), .ArrowFile, "o", budget, k)?
+    assert ost.inferred_type == "utf8"
+    assert ost.sum_value is .None
+    let oq = arrow_query_bytes("c.feather", file_bytes.view_of(), .ArrowFile, .None, .Some("o"), [], 0u64, 10u64, budget, k)?
+    assert oq.sum_value is .None
+
+    let tq = arrow_query_bytes("c.feather", file_bytes.view_of(), .ArrowFile, .Some(parse_predicate("t == '007'")?), .None, [], 0u64, 10u64, budget, k)?
+    assert tq.matched_count == 1u64
+    let tq2 = arrow_query_bytes("c.feather", file_bytes.view_of(), .ArrowFile, .Some(parse_predicate("t == '7'")?), .None, [], 0u64, 10u64, budget, k)?
+    assert tq2.matched_count == 1u64
+    let tq3 = arrow_query_bytes("c.feather", file_bytes.view_of(), .ArrowFile, .Some(parse_predicate("t == 7")?), .None, [], 0u64, 10u64, budget, k)?
+    assert tq3.matched_count == 2u64
+
+    let sn = arrow_query_bytes("c.feather", file_bytes.view_of(), .ArrowFile, .Some(parse_predicate("s != 0")?), .None, [], 0u64, 10u64, budget, k)?
+    assert sn.matched_count == 3u64
+    let tn = arrow_query_bytes("c.feather", file_bytes.view_of(), .ArrowFile, .Some(parse_predicate("t != 7")?), .None, [], 0u64, 10u64, budget, k)?
+    assert tn.matched_count == 1u64
+}

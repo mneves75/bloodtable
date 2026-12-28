@@ -1,0 +1,137 @@
+"""Run with python3 scripts/verify_formats.py <executable> and PyArrow installed."""
+
+import json
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from decimal import Decimal
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+
+def cli(cmd, file, *args, reject=None):
+    result = subprocess.run([sys.argv[1], cmd, file, *args, "--format", "json"],
+                            capture_output=True, text=True, timeout=15)
+    if reject:
+        if result.returncode <= 0 or result.stdout or f"[{reject}]" not in result.stderr:
+            raise AssertionError((result.args, result.returncode, result.stderr, result.stdout[:200]))
+        return
+    result.check_returncode()
+    return json.loads(result.stdout)
+
+
+def check(label, actual, expected):
+    if actual != expected:
+        raise AssertionError(f"{label}: got {actual!r}, expected {expected!r}")
+
+
+def sqlite_cases(root):
+    path = root / "table.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE data (id INTEGER PRIMARY KEY, amount INTEGER)")
+        db.executemany("INSERT INTO data VALUES (?, ?)",
+                       ((i, None if i % 7 == 0 else i - 512) for i in range(1, 1028)))
+        sql = "SELECT id FROM data WHERE id > 1024 ORDER BY id"
+        expected = [[str(x)] for x, in db.execute(sql)]
+        aggregates = db.execute("SELECT count(*),count(*)-count(amount),min(amount),"
+                                "max(amount),sum(amount) FROM data").fetchone()
+    original = path.read_bytes()
+    stats = cli("stats", path)["stats"]
+    check("SQLite ordinal", [s["column"] for s in stats], ["id", "amount"])
+    check("SQLite single", cli("stats", path, "--column", "amount")["stats"], stats[1:])
+    count, nulls, low, high, total = aggregates
+    check("SQLite stats", [stats[1][k] for k in ("count", "nulls", "min", "max", "sum")],
+          [count, nulls, str(low), str(high), str(total)])
+    query = cli("query", path, "--sql", sql, "--offset", "1", "--limit", "1")
+    check("SQLite page", query["slice"]["rows"], expected[1:2])
+    check("SQLite more rows", query["slice"]["truncated"], True)
+    filtered = cli("query", path, "--where", "id > 1024", "--columns", "id", "--sum", "id")
+    check("SQLite rows", filtered["slice"]["rows"], expected)
+    check("SQLite sum", filtered["sum_value"], str(sum(int(x) for x, in expected)))
+    cli("query", path, "--sql", "DELETE FROM data", reject="invalid_query")
+    cli("query", path, "--sql", sql + "; SELECT 1", reject="invalid_query")
+    cli("query", path, "--sql", "SELECT " + ",".join(["1"] * 257), reject="budget")
+    check("SQLite unchanged", path.read_bytes() == original, True)
+    view = root / "view.db"
+    with closing(sqlite3.connect(view)) as db, db:
+        db.execute("CREATE VIEW explicit_view AS SELECT 42 AS answer")
+    cli("head", view, reject="invalid_query")
+    page = cli("head", view, "--table", "explicit_view")
+    check("explicit view", (page["rows"], page["total_rows"]), ([["42"]], None))
+
+
+def group_cases(root):
+    for width in (63, 64, 127):
+        file = root / f"groups-{width}.db"
+        with closing(sqlite3.connect(file)) as db, db:
+            db.execute("CREATE TABLE data (" + ",".join(f'"col {i}"' for i in range(width)) + ")")
+            db.executemany("INSERT INTO data VALUES (" + ",".join("?" * width) + ")",
+                           ([i + n if n % 3 else None for i in range(width)] for n in range(9)))
+        stats = cli("stats", file)["stats"]
+        check("SQLite group boundaries", [(s["nulls"], s["sum"]) for s in stats],
+              [(3, str(6 * i + 27)) for i in range(width)])
+
+
+def parquet_cases(root):
+    flat, nested = root / "flat.parquet", root / "nested.parquet"
+    numbers = list(range(10000))
+    pq.write_table(pa.table({"id": numbers}), flat, compression="zstd", row_group_size=2500)
+    q = cli("query", flat, "--where", "id >= 9876", "--sum", "id")
+    check("Parquet filtered sum", (q["matched_count"], q["sum_value"]),
+          (124, str(sum(numbers[9876:]))))
+    cli("head", flat, reject="unsupported")
+    pq.write_table(pa.table({"id": [[i] for i in numbers]}), nested, compression="zstd")
+    cli("info", nested, reject="unsupported")
+
+
+def arrow_cases(root, writer, reverse):
+    file = root / f"{writer.__name__}-{reverse}.arrow"
+    values = [2, 2**63, None, 0, 2**63 - 1, 2**64 - 1, 2**64 - 1]
+    if reverse:
+        values.reverse()
+    signed = [0, -2**63, -3, 2**63 - 1, None, -12, 7]
+    text = ["02", "2", None, "x", "", "02", "3"]
+    decimal = [Decimal(x) for x in ("0.00", "-0.01", "0.01", "42.00", "-1.10", "2.34", "8.76")]
+    hundreds = [Decimal(i * 100) for i in range(-3, 4)]
+    table = pa.table({"id": pa.array(values, pa.uint64()), "s": signed, "t": text,
+                      "d": pa.array(decimal, pa.decimal128(12, 2)),
+                      "h": pa.array(hundreds, pa.decimal128(12, -2))})
+    with writer(str(file), table.schema, options=pa.ipc.IpcWriteOptions(compression="zstd")) as out:
+        out.write_table(table, max_chunksize=3)
+    rows = [["" if x is None else str(x) for x in row]
+            for row in zip(values, signed, text, decimal, hundreds)]
+    check("IPC rendering", cli("head", file)["rows"], rows)
+    quoted = cli("query", file, "--where", "t == '02'")
+    check("quoted text", quoted["slice"]["rows"], [row for row in rows if row[2] == "02"])
+    stats = cli("stats", file)["stats"]
+    for index, data in ((1, signed), (0, values)):
+        numbers = [n for n in data if n is not None]
+        check("IPC stats", [stats[index][k] for k in ("count", "nulls", "min", "max", "sum")],
+              [len(data), data.count(None), str(min(numbers)), str(max(numbers)), str(sum(numbers))])
+    for op, threshold in ((">", 2), (">", 2**63 - 1), ("==", 2**64 - 1)):
+        matches = [n for n in values if n is not None and (n > threshold if op == ">" else n == threshold)]
+        query = cli("query", file, "--where", f"id {op} {threshold}", "--sum", "id",
+                    "--columns", "id", "--limit", "1")
+        check("IPC matched", query["matched_count"], len(matches))
+        check("IPC sum", query["sum_value"], str(sum(matches)))
+        check("IPC projection", query["slice"]["rows"], [[str(matches[0])]])
+
+
+if __name__ == "__main__":
+    scratch = Path(__file__).resolve().parents[1] / ".scratch/run/format-check"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=scratch) as directory:
+        root = Path(directory)
+        sqlite_cases(root)
+        group_cases(root)
+        print("SQLite passed")
+        parquet_cases(root)
+        print("Parquet passed")
+        for writer in (pa.ipc.new_file, pa.ipc.new_stream):
+            for reverse in (False, True):
+                arrow_cases(root, writer, reverse)
+            print(f"{writer.__name__} passed in both orders")

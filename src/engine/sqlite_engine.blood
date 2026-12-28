@@ -175,7 +175,7 @@ priv fn step_sqlite_bounded(
         e => fail bt_err(.InvalidQuery, "SQL prepare failed: ${e}")
     }
     if binding is .Some(value) {
-        st.bind(1u32, value.clone()) catch {
+        st.bind(1u32, value) catch {
             e => {
                 consume_stmt_end(bsqlite.Statement.cancel(move st, mut db))
                 fail bt_err(.InvalidQuery, "SQL bind failed: ${e}")

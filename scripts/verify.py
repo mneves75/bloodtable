@@ -3,6 +3,7 @@
 import csv
 import json
 import os
+import select
 import sqlite3
 import subprocess
 import sys
@@ -49,6 +50,11 @@ def pages(root):
             file.write_text("v\tw\n" + "\n".join(values) + "\n")
             v, w = run("stats", file, "--format", "json")["stats"]
             assert (v["type"], v["sum"], w["nulls"]) == ("text", None, 2)
+    large = root / "large.csv"
+    large.write_text("a,b\n" + ("a" * 4096 + "," + "b" * 4096 + "\n") * 550)
+    assert "[budget]" in run("info", large, "--max-file-mb", "1", status=1)
+    for command in ("head", "query"):
+        assert "[budget]" in run(command, large, "--limit", "550", status=1)
     file.write_text('v\n1\n"unfinished')
     run("head", file, "--limit", "1", status=1)
 
@@ -73,6 +79,9 @@ def session(root, modern):
                                    "io.modelcontextprotocol/clientCapabilities": {}}
             print(json.dumps(request), file=p.stdin, flush=True)
             if not notify:
+                if not select.select([p.stdout], [], [], 10)[0]:
+                    p.kill()
+                    raise TimeoutError(method)
                 reply = json.loads(p.stdout.readline())
                 assert reply["id"] == index, reply
                 return reply["result"]
@@ -90,6 +99,9 @@ def session(root, modern):
             rpc("notifications/initialized")
         assert len(rpc("tools/list")["tools"]) == 4
         assert call("inspect_dataset", file)["format"] == "csv"
+        call("sample_rows", file, True, limit=201)
+        call("sample_rows", file, True, unknown=1)
+        call("sample_rows", root / "large.csv", True, limit=100)
         stamp = file.stat()
         for value in (1, 1, 2, 3):
             if value > 1:

@@ -1,0 +1,74 @@
+namespace bloodtable
+
+/// Keep lexical extrema even during numeric inference. A late text field can change the type.
+pub struct ScalarStats {
+    nulls: u64 = 0u64
+    seen: bool = false
+    all_int: bool = true
+    numeric: bool = true
+    min_i: i64 = 0i64
+    max_i: i64 = 0i64
+    sum_i: parquet.I128
+    min_f: f64 = 0.0
+    max_f: f64 = 0.0
+    sum_f: f64 = 0.0
+    min_s: str = ""
+    max_s: str = ""
+}
+
+pub fn ScalarStats.add(mut s: ScalarStats, raw: [u8], empty_is_null: bool = true) {
+    if empty_is_null && raw.len() == 0u64 {
+        s.nulls += 1u64
+        return
+    }
+    let parsed: Option<i64> = try std.num.parse_i64_bytes(raw)
+    let value = 0.0
+    if parsed is .Some(v) {
+        // Valid decimal digits compare directly. Only retained extrema need to own bytes.
+        if !s.seen || std.bytes.cmp(raw, s.min_s) is .Less { s.min_s = bytes_to_lossy_str(raw) }
+        if !s.seen || std.bytes.cmp(raw, s.max_s) is .Greater { s.max_s = bytes_to_lossy_str(raw) }
+        if s.all_int {
+            if !s.seen || v < s.min_i { s.min_i = v }
+            if !s.seen || v > s.max_i { s.max_i = v }
+            s.sum_i.add_i64(v)
+        }
+        value = v.to_f64()
+    } else {
+        let text = bytes_to_lossy_str(raw)
+        if !s.seen || std.bytes.cmp(text, s.min_s) is .Less { s.min_s = text.clone() }
+        if !s.seen || std.bytes.cmp(text, s.max_s) is .Greater { s.max_s = text.clone() }
+        s.all_int = false
+        // An out-of-range integer must never silently round into a float.
+        if s.numeric && !is_pure_int_syntax(text) {
+            match parse_finite_f64(text) {
+                .Some(v) => value = v,
+                .None => s.numeric = false,
+            }
+        } else {
+            s.numeric = false
+        }
+    }
+    if s.numeric {
+        if !s.seen || value < s.min_f { s.min_f = value }
+        if !s.seen || value > s.max_f { s.max_f = value }
+        s.sum_f += value
+        s.numeric = std.f64.is_finite(s.sum_f)
+    }
+    s.seen = true
+}
+
+pub fn ScalarStats.finish(s: ScalarStats, name: str, count: u64, cap: u64) -> ColumnStats {
+    let (kind, lo, hi, sum): (str, str, str, Option<str>) = if !s.seen {
+        ("null", "", "", .None)
+    } else if s.all_int {
+        ("int64", "${s.min_i}", "${s.max_i}", .Some(i128_decimal_str(s.sum_i)))
+    } else if s.numeric {
+        ("float64", "${s.min_f}", "${s.max_f}", .Some("${s.sum_f}"))
+    } else {
+        ("text", truncate_utf8(s.min_s, cap), truncate_utf8(s.max_s, cap), .None)
+    }
+    ColumnStats {
+        name: name.clone(), inferred_type: kind, count, nulls: s.nulls,
+        min_value: lo, max_value: hi, sum_value: sum,
+    }
+}
