@@ -11,7 +11,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Rand
         let args = std.os.args()
         let cmd = parse_cli_args(args.view_of(), cwd) catch {
             BloodTableError { kind, message } => {
-                std.sys.Stdio.eprintln("error [${ErrorKind.label(kind)}]: ${message}")
+                std.sys.Stdio.eprintln(terminal_text("error [${ErrorKind.label(kind)}]: ${message}"))
                 let code = match kind {
                     .InvalidArgs => 2u8,
                     _ => 1u8,
@@ -19,6 +19,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Rand
                 return code
             }
         }
-        run_cli_command(move cmd)
+        run_cli_command(move cmd) catch {
+            BloodTableError { kind, message } => {
+                std.sys.Stdio.eprintln(terminal_text("error [${ErrorKind.label(kind)}]: ${message}"))
+                return 1u8
+            }
+        }
     }
 }

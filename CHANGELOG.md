@@ -9,7 +9,9 @@ All notable changes to BloodTable are documented in this file.
 - Arrow IPC files and streams release decoded batches as they advance. UInt64 predicates, extrema and wide sums preserve the full unsigned range.
 - SQLite groups aggregate expressions, shares one bounded statement reader and preserves metadata and count errors.
 - The native grid loads pages beyond row 1,000, applies filters across the dataset, adapts column widths and computes stats on demand. Flat Parquet supports filtered integer sums in the viewer.
-- The benchmark rejects empty datasets and counts populated draws. Consumer regression checks and bounded TLA+ models accompany the release.
+- The benchmark requires CSV or TSV data, rejects empty datasets and counts populated draws. Consumer regression checks and bounded TLA+ models accompany the release.
+- The viewer projects columns by position, so repeated headers no longer stall wheel scrolling. Completed SQLite aggregates are retained even if a single blocking step outlasts the streaming deadline.
+- Table and TSV output neutralize terminal controls. Parquet statistics share one metadata read and cap text extrema at UTF-8 boundaries.
 
 ## [0.1.0] - 2026-12-28
 

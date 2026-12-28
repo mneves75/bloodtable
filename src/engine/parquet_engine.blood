@@ -38,11 +38,36 @@ pub fn parquet_inspect_bytes(path: str, bytes: [u8]) -> DatasetInfo fails { Bloo
     }
 }
 
-pub fn parquet_column_stats_bytes(path: str, bytes: [u8], col_name: str) -> ColumnStats fails { BloodTableError } {
+/// Resolve the input once, even for an all-column request. Viewer ranges use
+/// physical column positions so repeated labels cannot redirect a selection.
+pub fn parquet_stats_bytes(
+    path: str, bytes: [u8], column: Option<str>, budget: SafetyBudget,
+    start: u64 = 0u64, stop: u64 = std.u64.MAX,
+) -> Vec<ColumnStats> fails { BloodTableError } {
     let meta = parquet_read_meta(path, bytes)?
-    let col_idx = parquet.find_column(meta, col_name) catch {
-        e => fail bt_err(.InvalidQuery, "Parquet column '${col_name}' error in '${path}': ${e}")
+    let first = start
+    let end = if stop == std.u64.MAX { meta.leaves.len() } else { stop }
+    if column is .Some(name) {
+        first = parquet.find_column(meta, name) catch {
+            e => fail bt_err(.InvalidQuery, "Parquet column '${name}' error in '${path}': ${e}")
+        }
+        end = first + 1u64
     }
+    if first > end || end > meta.leaves.len() { fail bt_err(.InvalidQuery, "Invalid Parquet column range") }
+    let out: Vec<ColumnStats> = []
+    let remaining = budget.max_result_bytes
+    for i in first..end {
+        let st = parquet_stat(bytes, meta, i, budget.max_cell_bytes)?
+        let size = st.name.len() + st.min_value.len() + st.max_value.len() + st.inferred_type.len() + 128u64
+        if size > remaining { fail bt_err(.Budget, "Parquet statistics exceed max_result_bytes") }
+        remaining -= size
+        out.push(st)
+    }
+    out
+}
+
+priv fn parquet_stat(bytes: [u8], meta: parquet.FileMetaData, col_idx: u64, cap: u64) -> ColumnStats fails { BloodTableError } {
+    let col_name = meta.leaves[col_idx].name
     let lf = meta.leaves[col_idx]
     let type_lbl = parquet.PhysicalType.label(lf.phys_type)
     let st = parquet.stats_column_slice(bytes, meta, col_idx) catch {
@@ -60,8 +85,8 @@ pub fn parquet_column_stats_bytes(path: str, bytes: [u8], col_name: str) -> Colu
         min_v = "${st.min_float}"
         max_v = "${st.max_float}"
     } else if st.has_bytes {
-        min_v = std.text.from_utf8_lossy(st.min_bytes.view_of())
-        max_v = std.text.from_utf8_lossy(st.max_bytes.view_of())
+        min_v = truncate_utf8(std.text.from_utf8_lossy(st.min_bytes.view_of()), cap)
+        max_v = truncate_utf8(std.text.from_utf8_lossy(st.max_bytes.view_of()), cap)
     }
     let sum_opt: Option<str> = match lf.phys_type {
         .Int32 | .Int64 => {

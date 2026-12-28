@@ -107,6 +107,10 @@ def parquet_cases(root):
     check("Parquet filtered sum", (q["matched_count"], q["sum_value"]),
           (124, str(sum(numbers[9876:]))))
     cli("head", flat, reject="unsupported")
+    wide = root / "text.parquet"
+    pq.write_table(pa.table({"label": ["é" * 3000]}), wide, compression=None, use_dictionary=False)
+    text = cli("stats", wide)["stats"][0]
+    check("bounded UTF-8 extrema", [text["min"], text["max"]], ["é" * 2048] * 2)
     pq.write_table(pa.table({"id": [[i] for i in numbers]}), nested, compression="zstd")
     cli("info", nested, reject="unsupported")
 

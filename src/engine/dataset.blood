@@ -157,22 +157,7 @@ pub fn engine_column_stats_cached(
         }
         .Parquet => {
             let raw = read_file_bounded_nofollow(resolved, budget)?
-            let info = parquet_inspect_bytes(resolved, raw.view_of())?
-            let out: Vec<ColumnStats> = []
-            match col_opt {
-                .Some(cn) => out.push(parquet_column_stats_bytes(resolved, raw.view_of(), cn)?),
-                .None => {
-                    for c in info.columns {
-                        let s_res = try parquet_column_stats_bytes(resolved, raw.view_of(), c.name)
-                        match s_res {
-                            .Ok(st) => out.push(st),
-                            .Err(BloodTableError { message, .. }) => {
-                                fail bt_err(.Unsupported, "Parquet stats failed for '${c.name}': ${message}")
-                            }
-                        }
-                    }
-                }
-            }
+            let out = parquet_stats_bytes(resolved, raw.view_of(), col_opt, budget)?
             (fmt, out)
         }
     }

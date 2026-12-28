@@ -32,6 +32,12 @@ test "gui headless scene renders vlist pages columns filters and parquet notice"
         assert s.row_count == 2u64
         gui_update_live(mut s, .ClearFilter, mut cmds)
         assert s.row_count == 3u64
+        gui_update_live(mut s, .FilterChanged { text: "unknown == test" }, mut cmds)
+        gui_update_live(mut s, .ApplyFilter, mut cmds)
+        assert s.status_note.contains("Error")
+        gui_update_live(mut s, .ClearFilter, mut cmds)
+        assert s.status_note.is_empty() && s.filter_text.is_empty()
+        assert s.row_count == 3u64
 
         // Mode switch computes CSV stats
         gui_update_live(mut s, .SetMode { mode: .SchemaStats }, mut cmds)
@@ -150,6 +156,16 @@ test "gui SQLite filters full values across pages and switches tables atomically
         assert s.base_info.table_name == "empty_table"
         assert s.active_filter is .None
         assert s.row_count == 0u64
+        let live = gui_load_initial(path, .Some("items"), RootScope.any(), budget)?
+        gui_update_live(mut live, .JumpBottom, mut cmds)
+        assert live.selected_row == 1000u64
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("DELETE FROM items")?
+        }
+        gui_update_live(mut live, .JumpTop, mut cmds)
+        assert live.row_count == 0u64 && live.selected_row == 0u64
         std.sys.Fs.write(path, b"corrupt")?
         gui_update_live(mut s, .SwitchNextTable, mut cmds)
         assert s.base_info.table_name == "empty_table"
@@ -171,11 +187,14 @@ test "gui narrow and wide scenes preserve controls and duplicate columns across 
         let s = gui_build_state_from_csv(path, move ds, RootScope.any(), SafetyBudget.default())?
         let cmds = ui.Cmds.new<GuiMsg>()
         let sh = ui.FakeShell {}
-        for wide in [true, false] {
-            let width: f32 = if wide { 1280.0 } else { 600.0 }
+        let widths: [f32; 3] = [1280.0, 375.0, 600.0]
+        for width in widths {
             gui_resize(mut s, width, 460.0)?
             let w = ui.Scene.open<GuiMsg>(64, width, 460.0)
             let _ = w.step_with(s, mut sh, ui.OutlineText {}, gui_draw)
+            let title = ui.key("root").child(if width < 500.0 { "identity" } else { "topbar" }).child("fname")
+            let .Some(frame) = w.rect_of(title) else { assert false; return }
+            assert frame.w > 0.0 && frame.x + frame.w <= width
             let id = ui.key("root").child("topbar").child("col_next")
             let .Some(before) = w.rect_of(id) else { assert false; return }
             assert before.x >= 0.0 && before.w > 0.0 && before.x + before.w <= width
@@ -191,5 +210,56 @@ test "gui narrow and wide scenes preserve controls and duplicate columns across 
         for _ in 0..21u64 { gui_update_live(mut s, .ColPageNext, mut cmds) }
         assert s.col_offset == 63u64
         assert gui_cell_row_at(s, 0u64)[1] == "última"
+    }
+}
+
+test "gui wheel scrolls through duplicate headers and preserves distinct projected values" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let body = std.bytes.Bytes.new()
+        let names = std.text.repeat("name,", 100u64)
+        body.push_str("id,${names}tail\n")
+        let suffix = std.text.repeat(",x", 98u64)
+        for i in 0..220u64 { body.push_str("${i},left,right${suffix},end\n") }
+        for cap in [1000u64, 8u64] {
+            let budget = SafetyBudget { max_rows_cli: cap, ..SafetyBudget.default() }
+            let ds = CsvDataset.open_bytes("wide.csv", body.view_of(), .Csv, budget, std.crypto.SipKey.random()?)?
+            let s = gui_build_state_from_csv("wide.csv", move ds, RootScope.any(), budget)?
+            let cmds = ui.Cmds.new<GuiMsg>()
+            for _ in 0..50u64 { gui_update_live(mut s, .WheelScroll { dy: 14.0 }, mut cmds) }
+            assert s.first_row + s.vlist.shown().anchor == 25u64
+            let row = gui_cell_row_at(s, 25u64)
+            assert row[0] == "25" && row[1] == "left" && row[2] == "right"
+            gui_update_live(mut s, .FilterChanged { text: "id >= 100" }, mut cmds)
+            gui_update_live(mut s, .ApplyFilter, mut cmds)
+            gui_update_live(mut s, .JumpBottom, mut cmds)
+            let last = gui_cell_row_at(s, s.selected_row)
+            assert last[0] == "219" && last[1] == "left" && last[2] == "right"
+        }
+    }
+}
+
+test "gui Arrow duplicate columns stay distinct in grid and statistics" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("bt_gui_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("duplicates.feather")?
+        let fields: Vec<arrow.Field> = []
+        let arrays: Vec<arrow.Array> = []
+        for i in 1u64..8u64 {
+            fields.push(arrow.Field.new("value", .Int64, false))
+            arrays.push(arrow.Array.from_i64s([i.to_i64(), i.to_i64()]))
+        }
+        let schema = arrow.Schema.new(fields)
+        let batch = arrow.RecordBatch.new(schema.clone(), arrays)?
+        let raw = arrow.write_file(schema, [batch])?
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move raw))?
+        let s = gui_load_initial(path, .None, RootScope.any(), SafetyBudget.default())?
+        let cmds = ui.Cmds.new<GuiMsg>()
+        assert gui_cell_row_at(s, 0u64)[0] == "1"
+        gui_update_live(mut s, .ColPageNext, mut cmds)
+        assert gui_cell_row_at(s, 0u64)[0] == "7"
+        gui_update_live(mut s, .SetMode { mode: .SchemaStats }, mut cmds)
+        let .Some(stats) = s.stats else { assert false; return }
+        assert stats.len() == 1u64 && stats[0].sum_value == .Some("14")
     }
 }

@@ -7,12 +7,12 @@ BIN="${2:-out/bloodtable}"
 
 mkdir -p "$FIX_DIR"
 if [ ! -x "$BIN" ]; then
-  blood build --release bloodtable.main -o "$BIN"
+  blood build --frozen --release bloodtable.main -o "$BIN"
   codesign --force --options runtime --sign - "$BIN"
 fi
 
 echo "Generating synthetic fixtures in $FIX_DIR (bounded <= 100 MB)..."
-UV_CACHE_DIR="$FIX_DIR/uv-cache" uv run --with pyarrow python3 - "$FIX_DIR" <<'PY'
+UV_CACHE_DIR="$FIX_DIR/uv-cache" uv run --with pyarrow==27.0.0 python3 - "$FIX_DIR" <<'PY'
 import csv, os, sqlite3, sys
 import pyarrow as pa
 import pyarrow.feather as feather

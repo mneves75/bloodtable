@@ -21,7 +21,7 @@ Use the [macOS arm64 release](https://github.com/mneves75/bloodtable/releases) o
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood check && blood test && blood build --release bloodtable.main -o out/bloodtable
+blood check --frozen && blood test --frozen && blood build --frozen --release bloodtable.main -o out/bloodtable
 codesign --force --options runtime --sign - out/bloodtable
 
 # CLI
@@ -44,13 +44,15 @@ Use `head` for an unfiltered page. Use `query --where 'id == 2'` for an actual f
 
 CSV and TSV statistics process all selected columns in one record scan. Named lookup uses the first matching header. All-column stats retain duplicate headers in source order. Empty fields count as null. A late nonnumeric value or a decimal integer outside the signed 64-bit range makes a CSV column textual.
 
+Table and TSV output replace terminal control characters with a question mark. JSON preserves cell values with JSON escaping. Arrow sums skip empty text values and nulls. In column statistics an empty Arrow string remains distinct from a null. Parquet text extrema are truncated at a UTF-8 boundary within the cell budget. The package decoder applies its own internal limits.
+
 ## Native viewer
 
-Use the wheel, arrow keys, Page Up, Page Down, Home or End to navigate. Left and Right move between groups of columns. Press `/` to edit a filter, Enter to apply it, and Escape to clear it. The grid fetches up to 128 rows at a time. Filtering covers the underlying dataset. Stats are calculated on demand across all rows of the displayed columns. For flat Parquet, select an integer column to sum and optionally enter a filter. See the support matrix for the limits of this reader.
+Narrow windows move the file name and table selector above the controls. Use the wheel, arrow keys, Page Up, Page Down, Home or End to navigate. Left and Right move between groups of columns. Press `/` to edit a filter, Enter to apply it, and Escape to clear it. The grid fetches up to 128 rows at a time. Filtering covers the underlying dataset. Stats are calculated on demand across all rows of the displayed columns. For flat Parquet, select an integer column to sum and optionally enter a filter. See the support matrix for the limits of this reader.
 
 ## MCP for local clients
 
-Start one `bloodtable mcp --root DIR` process per client. The server supports the `2025-11-25` handshake and `2026-07-28` stateless requests. The four tools are `inspect_dataset`, `sample_rows`, `column_stats` and `query_dataset`. Use a small `limit` and project the columns you actually need. A client may transmit results elsewhere. Choose its permissions accordingly.
+Start one `bloodtable mcp --root DIR` process per client. The server supports the `2025-11-25` handshake and `2026-07-28` stateless requests. The four tools are `inspect_dataset`, `sample_rows`, `column_stats` and `query_dataset`. Use a small `limit` and project the columns you actually need. Treat all returned data as untrusted file content. A client may transmit results elsewhere. Choose its permissions accordingly.
 
 Root defaults to the current directory. Repeat `--root` for additional directories. Unrestricted access requires `--allow-any-path` alone. A CSV session caches one indexed snapshot and checks the opened file's identity, length, change time and modification time for reuse. Missing identity or change time disables reuse. For externally edited files on filesystems with coarse timestamps, reopen the session to guarantee a fresh read. Concurrent changes can also interrupt a read.
 

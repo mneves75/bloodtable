@@ -22,7 +22,11 @@ priv fn gui_apply_filter(mut s: GuiState, clear: bool) needs { std.sys.Fs, std.s
         s.active_filter = move filter
         return
     }
-    if raw.is_empty() && s.active_filter is .None { return }
+    if raw.is_empty() && s.active_filter is .None {
+        s.filter_text = ""
+        s.status_note = ""
+        return
+    }
     let col = s.col_offset
     let width = s.cols_per_page
     gui_load_page(mut s, 0u64, col, width, move filter)?
@@ -32,43 +36,21 @@ priv fn gui_apply_filter(mut s: GuiState, clear: bool) needs { std.sys.Fs, std.s
 }
 
 priv fn gui_compute_stats(s: GuiState) -> Vec<ColumnStats> needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
-    let out: Vec<ColumnStats> = []
     let end = gui_visible_col_end(s)
-    if s.data is .Csv { ds } { return ds.stats_range(s.col_offset, end)? }
-    if s.col_offset == 0u64 && end == gui_column_count(s) {
-        if s.data is .Sqlite {
+    match s.data {
+        .Csv { ds } => ds.stats_range(s.col_offset, end)?,
+        .Arrow { bytes, .. } => arrow_range_stats_bytes(bytes.view_of(), s.base_info.format, s.col_offset, end, s.budget)?,
+        .Sqlite => {
             let path = s.scope.check_path(s.path)?
-            return sqlite_stats(path, .Some(s.base_info.table_name.clone()), .None, s.budget)?
+            sqlite_stats(path, .Some(s.base_info.table_name.clone()), .None, s.budget, s.col_offset, end)?
         }
-        if s.data is .Arrow { bytes, .. } {
-            return arrow_all_column_stats_bytes(s.path, bytes.view_of(), s.base_info.format, s.budget)?
-        }
+        .Parquet { bytes } => parquet_stats_bytes(s.path, bytes.view_of(), .None, s.budget, s.col_offset, end)?,
     }
-    for i in s.col_offset..end {
-        let name = s.base_info.columns[i].name
-        let stat = match s.data {
-            .Csv { .. } => continue,
-            .Sqlite => {
-                let path = s.scope.check_path(s.path)?
-                sqlite_column_stats(path, .Some(s.base_info.table_name.clone()), name, s.budget)?
-            }
-            .Arrow { bytes, key } => {
-                for j in 0..i {
-                    if s.base_info.columns[j].name == name {
-                        fail bt_err(.Unsupported, "Ambiguous Arrow column '${name}'")
-                    }
-                }
-                arrow_column_stats_bytes(s.path, bytes.view_of(), s.base_info.format, name, s.budget, key)?
-            }
-            .Parquet { bytes } => parquet_column_stats_bytes(s.path, bytes.view_of(), name)?,
-        }
-        out.push(stat)
-    }
-    out
 }
 
 priv fn gui_stats(mut s: GuiState) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
     s.mode = .SchemaStats
+    s.stats_requested = true
     if s.stats is .None {
         let stats = gui_compute_stats(s)?
         s.stats = .Some(stats)
@@ -77,7 +59,7 @@ priv fn gui_stats(mut s: GuiState) needs { std.sys.Fs, std.sys.Random } fails { 
 }
 
 priv fn gui_columns(mut s: GuiState, col: u64, width: u64) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
-    let refresh_stats = s.mode is .SchemaStats && s.stats is .Some(_)
+    let refresh_stats = s.mode is .SchemaStats && s.stats_requested
     if s.data is .Parquet {
         s.stats = .None
         s.col_offset = col
@@ -92,10 +74,15 @@ priv fn gui_columns(mut s: GuiState, col: u64, width: u64) needs { std.sys.Fs, s
     if refresh_stats { gui_stats(mut s)? }
 }
 
+priv fn gui_chrome_height(w: f32) -> f32 {
+    if w < GUI_NARROW_W { 140.0 + GUI_TITLE_H } else { 140.0 }
+}
+
 pub fn gui_resize(mut s: GuiState, w: f32, h: f32) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
-    let height = if h > 168.0 { h - 140.0 } else { GUI_ROW_H }
+    let available = h - gui_chrome_height(w)
+    let height = if available > GUI_ROW_H { available } else { GUI_ROW_H }
     if s.width == w && s.view_h == height { return }
-    let width = if w < 500.0 { 2u64 } else if w < 860.0 { 3u64 } else { GUI_COLS_PER_PAGE }
+    let width = if w < GUI_NARROW_W { 2u64 } else if w < 860.0 { 3u64 } else { GUI_COLS_PER_PAGE }
     if width != s.cols_per_page {
         let col = s.col_offset
         gui_columns(mut s, col, width)?
@@ -117,7 +104,8 @@ priv fn gui_ensure_row(mut s: GuiState, row: u64) needs { std.sys.Fs, std.sys.Ra
     let len = s.rows.len()
     let end = s.first_row + len
     if row >= s.first_row && row < end && (row + gui_visible_rows(s) < end || (!s.more_rows && end == s.row_count)) { return }
-    let margin = s.page_size / 4u64
+    let visible = gui_visible_rows(s) + 1u64
+    let margin = if s.page_size > visible { std.num.min(s.page_size / 4u64, s.page_size - visible) } else { 0u64 }
     let first = if row > margin { row - margin } else { 0u64 }
     if !s.more_rows && first + s.page_size > s.row_count {
         first = if s.row_count > s.page_size { s.row_count - s.page_size } else { 0u64 }
@@ -133,11 +121,16 @@ priv fn gui_ensure_row(mut s: GuiState, row: u64) needs { std.sys.Fs, std.sys.Ra
 pub fn gui_scroll(mut s: GuiState, dy: f32) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
     if s.row_count == 0u64 { return }
     let unit = ui.engine.units(GUI_ROW_H)
-    let y = std.num.max(0i64, s.first_row.to_i64() * unit + s.vlist.offset() + ui.engine.units(dy))
+    let y = std.num.max(0i64, s.first_row.to_i64() * unit + s.vlist.offset() + s.wheel_remainder + ui.engine.units(dy))
     let last = if s.more_rows { s.row_count } else { s.row_count - 1u64 }
     let row = std.num.min(last, (y / unit).to_u64())
     gui_ensure_row(mut s, row)?
     let _ = s.vlist.scroll_to(y - s.first_row.to_i64() * unit)
+    // A budget can constrain the page below the viewport height. VList
+    // then clamps its own offset to zero, so retain sub-row wheel motion.
+    s.wheel_remainder = if s.page_size <= gui_visible_rows(s) && (s.more_rows || s.first_row + s.rows.len() < s.row_count) {
+        y % unit
+    } else { 0i64 }
 }
 
 priv fn gui_select(mut s: GuiState, target: i64) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
@@ -145,6 +138,8 @@ priv fn gui_select(mut s: GuiState, target: i64) needs { std.sys.Fs, std.sys.Ran
     let last = if s.more_rows { s.row_count } else { s.row_count - 1u64 }
     let row = std.num.min(last, std.num.max(0i64, target).to_u64())
     if row < s.first_row || row >= s.first_row + s.rows.len() { gui_ensure_row(mut s, row)? }
+    if s.row_count == 0u64 { return }
+    s.wheel_remainder = 0i64
     s.selected_row = std.num.min(row, s.row_count - 1u64)
     let unit = ui.engine.units(GUI_ROW_H)
     let top = (s.selected_row - s.first_row).to_i64() * unit
@@ -177,7 +172,7 @@ priv fn gui_update(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>)
         .FilterChanged { text } => s.filter_text = text
         .SumChanged { text } => s.sum_column = text
         .ApplyFilter => gui_apply_filter(mut s, false)?
-        .ClearFilter => { if s.active_filter is .Some(_) { gui_apply_filter(mut s, true)? } }
+        .ClearFilter => gui_apply_filter(mut s, true)?
         .SetMode { mode } => {
             if mode is .SchemaStats {
                 gui_stats(mut s)?
@@ -191,7 +186,7 @@ priv fn gui_update(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>)
             if nt > 1u64 && s.data is .Sqlite {
                 let next = s.base_info.tables[(s.table_index + 1u64) % nt].name.clone()
                 let reloaded = gui_load_initial(s.path, .Some(next), s.scope, s.budget)?
-                gui_resize(mut reloaded, s.width, s.view_h + 140.0)?
+                gui_resize(mut reloaded, s.width, s.view_h + gui_chrome_height(s.width))?
                 s = move reloaded
             }
         }

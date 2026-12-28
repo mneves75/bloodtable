@@ -91,27 +91,41 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
         "${s.row_count} matches"
     } else if s.more_rows {
         "${s.row_count}+ rows"
-    } else {
+    } else if s.data is .Parquet {
         match s.base_info.row_count {
             .Some(n) => "${n} rows",
-            .None => "${s.row_count} rows",
+            .None => "Unknown row count",
         }
+    } else {
+        "${s.row_count} rows"
     }
     let file_name = std.path.file_name(s.path) ?? s.path.clone()
     let compact = s.width < 860.0
+    let narrow = s.width < GUI_NARROW_W
     let label = if s.data is .Sqlite { s.base_info.table_name.clone() } else { file_name }
+    let label_limit = if narrow { 20u64 } else if compact { 12u64 } else { 28u64 }
+    let title = if label.len() > label_limit { "${truncate_utf8(label, label_limit)}…" } else { label }
     let first_col = if total_cols == 0u64 { 0u64 } else { col_start + 1u64 }
 
     v.col("root", ui.Box { h: .Fill, style: bg_root }) { mut v =>
+        if narrow {
+            v.row("identity", ui.Box { h: .Fixed(GUI_TITLE_H), align: .Center, gap: 6.0, style: bar_st }) { mut v =>
+                v.text_box("fname", title, .Fill, .Hug, title_st)
+                v.text("fmt", fmt_lbl, badge_st)
+                if s.base_info.tables.len() > 1u64 {
+                    v.button("next_tbl", "Table", .SwitchNextTable)
+                }
+            }
+        }
         v.row("topbar", ui.Box { h: .Fixed(42.0), align: .Center, gap: 8.0, style: bar_st }) { mut v =>
-            if s.width >= 500.0 {
-                v.text_box("fname", truncate_utf8(label, if compact { 12u64 } else { 28u64 }), .Fill, .Hug, title_st)
+            if !narrow {
+                v.text_box("fname", title, .Fill, .Hug, title_st)
             }
             if !compact {
                 v.text("fmt", fmt_lbl, badge_st)
                 v.text_box("counts", total_rows_txt, .Fixed(140.0), .Hug, muted_st)
             }
-            if s.base_info.tables.len() > 1u64 {
+            if !narrow && s.base_info.tables.len() > 1u64 {
                 v.button("next_tbl", if compact { "Table" } else { "Next table" }, .SwitchNextTable)
             }
             if !(s.data is .Parquet) {
@@ -144,7 +158,7 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
                     v.button("apply_filter", "Apply", .ApplyFilter)
                 }
                 v.row("clear", ui.Box { w: .Fixed(62.0), align: .Center }) { mut v =>
-                    if s.active_filter is .Some(_) {
+                    if s.active_filter is .Some(_) || !s.filter_text.is_empty() {
                         v.button("clear_filter", "Clear", .ClearFilter)
                     } else {
                         v.text("inactive", "Clear", muted_st)

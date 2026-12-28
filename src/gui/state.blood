@@ -2,7 +2,9 @@ namespace bloodtable
 
 pub const GUI_ROW_H: f32 = 28.0
 pub const GUI_COLS_PER_PAGE: u64 = 6u64
-pub const GUI_DEFAULT_VIEW_H: f32 = 640.0
+pub const GUI_DEFAULT_VIEW_H: f32 = 660.0
+pub const GUI_NARROW_W: f32 = 500.0
+pub const GUI_TITLE_H: f32 = 36.0
 
 @derive(Copy, Eq, Show)
 pub enum GuiMode {
@@ -49,6 +51,7 @@ pub struct GuiState {
     // Absolute indices stay independent of the bounded physical list.
     pub first_row: u64 = 0u64
     pub page_size: u64 = 0u64
+    pub wheel_remainder: i64 = 0i64
     pub rows: Vec<Vec<str>> = []
     pub row_count: u64 = 0u64
     pub more_rows: bool = false
@@ -59,6 +62,7 @@ pub struct GuiState {
     pub sum_column: str = ""
     pub active_filter: Option<str> = .None
     pub stats: Option<Vec<ColumnStats>> = .None
+    pub stats_requested: bool = false
     pub table_index: u64 = 0u64
     pub status_note: str = ""
 }
@@ -91,65 +95,42 @@ priv fn gui_fetch(
         .None => .None,
     }
     let end = std.num.min(col + width, gui_column_count(s))
-    let names: Vec<str> = []
-    // Named projections resolve the first occurrence. Preserve ordinal identity
-    // for duplicate headers by slicing those pages after a bounded full row read.
-    let by_ordinal = false
-    for i in col..end {
-        let name = s.base_info.columns[i].name
-        for j in 0..i {
-            if s.base_info.columns[j].name == name { by_ordinal = true; break }
-        }
-        if by_ordinal { names.clear(); break }
-        names.push(name.clone())
-    }
-    let ncols = if by_ordinal { gui_column_count(s) } else { names.len() }
+    let ordinals: Vec<u64> = []
+    for i in col..end { ordinals.push(i) }
     let b = s.budget
     let cells = b.max_result_bytes / std.num.max(1u64, b.max_cell_bytes)
-    let limit = std.num.min(std.num.min(128u64, b.max_rows_cli), cells / std.num.max(ncols, 1u64))
+    let limit = std.num.min(std.num.min(128u64, b.max_rows_cli), cells / std.num.max(ordinals.len(), 1u64))
     if limit == 0u64 { fail bt_err(.Budget, "Row is wider than the page budget") }
-    let cols = names.view_of()
+    let cols = ordinals.view_of()
     let sl = match s.data {
         .Csv { ds } => {
             if pred is .Some(_) {
-                let q = ds.query(pred, .None, cols, first, limit)?
+                let q = ds.query_at(pred, .None, cols, first, limit)?
                 q.slice
             } else {
-                ds.sample_rows(first, limit, cols)?
+                ds.sample_rows_at(first, limit, cols)?
             }
         }
         .Sqlite => {
             let path = s.scope.check_path(s.path)?
             let tbl: Option<str> = .Some(s.base_info.table_name.clone())
+            let names: Vec<str> = []
+            for i in cols { names.push(s.base_info.columns[i].name.clone()) }
             if pred is .Some(_) {
-                let q = sqlite_query(path, tbl, .None, pred, .None, cols, first, limit, b)?
+                let q = sqlite_query(path, tbl, .None, pred, .None, names.view_of(), first, limit, b)?
                 q.slice
             } else {
-                sqlite_sample_rows(path, tbl, cols, first, limit, b)?
+                sqlite_sample_rows(path, tbl, names.view_of(), first, limit, b)?
             }
         }
         .Arrow { bytes, key } => {
-            let fmt = s.base_info.format
-            if pred is .Some(_) {
-                let q = arrow_query_bytes(s.path, bytes.view_of(), fmt, pred, .None, cols, first, limit, b, key)?
-                q.slice
-            } else {
-                arrow_sample_rows_bytes(s.path, bytes.view_of(), fmt, cols, first, limit, b, key)?
-            }
+            let q = arrow_query_at_bytes(s.path, bytes.view_of(), s.base_info.format, pred, .None, cols, first, limit, b, key)?
+            q.slice
         }
         .Parquet { .. } => fail bt_err(.Unsupported, PARQUET_V1_LIMIT_NOTE),
     }
     if first > 0u64 && sl.rows.len() == 0u64 {
         fail bt_err(.Io, "Row unavailable. Reopen the dataset to refresh it.")
-    }
-    if by_ordinal {
-        let projected: Vec<Vec<str>> = []
-        for r in sl.rows {
-            let row: Vec<str> = []
-            for i in col..end { row.push(r[i].clone()) }
-            projected.push(row)
-        }
-        sl.rows = projected
     }
     sl
 }
@@ -164,11 +145,17 @@ pub fn gui_load_page(
         .Some(total) => total,
         .None => seen,
     }
+    if s.row_count == 0u64 {
+        s.selected_row = 0u64
+    } else if s.selected_row >= s.row_count {
+        s.selected_row = s.row_count - 1u64
+    }
+    s.wheel_remainder = 0i64
     s.first_row = first
     s.page_size = sl.limit
     s.rows = sl.rows
     s.active_filter = move filter
-    if s.col_offset != col || s.cols_per_page != width { s.stats = .None }
+    if s.data is .Sqlite || s.col_offset != col || s.cols_per_page != width { s.stats = .None }
     s.col_offset = col
     s.cols_per_page = width
     s.vlist = make_vlist(s.rows.len(), s.view_h)

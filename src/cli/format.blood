@@ -1,5 +1,25 @@
 namespace bloodtable
 
+/// Preserve layout separators but keep control codes out of terminal output.
+/// Machine-readable JSON has its own escaping and must retain original field values.
+pub fn terminal_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 194u8 && i + 1u64 < s.len() && s.byte(i + 1u64) < 160u8 {
+            out.push_byte('?')
+            i += 1u64
+        } else if (c < 32u8 && c != '\t' && c != '\n') || c == 127u8 {
+            out.push_byte('?')
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
 /// Appends a strict RFC 8259 JSON-escaped string (with surrounding double quotes).
 pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')

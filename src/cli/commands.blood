@@ -36,9 +36,10 @@ Exit codes:
   2  usage / argument error or window open failure
 """
 
-priv fn println_stdout(s: str) -> u8 needs { std.sys.Stdio } {
+priv fn println_stdout(s: str, format: OutputFormat = .Table) -> u8 needs { std.sys.Stdio } {
     let msg = if s.ends_with("\n") { s.clone() } else { "${s}\n" }
-    std.sys.Stdio.write_out(msg) catch {
+    let output = if format is .Json { move msg } else { terminal_text(msg) }
+    std.sys.Stdio.write_out(output) catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("error [io]: failed writing stdout (${kind})")
             return 1u8
@@ -47,50 +48,28 @@ priv fn println_stdout(s: str) -> u8 needs { std.sys.Stdio } {
     0u8
 }
 
-pub fn run_cli_command(move cmd: CliCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, ui.WindowHost } {
+pub fn run_cli_command(move cmd: CliCommand) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, ui.WindowHost } fails { BloodTableError } {
     match move cmd {
         .Help => println_stdout(HELP_TEXT),
         .Version => println_stdout("bloodtable ${VERSION_STR}"),
         .Info { path, table, format, scope, budget } => {
-            let info = engine_inspect(path, table, scope, budget) catch {
-                BloodTableError { kind, message } => {
-                    std.sys.Stdio.eprintln("error [${ErrorKind.label(kind)}]: ${message}")
-                    return 1u8
-                }
-            }
-            println_stdout(format_info(info, format))
+            let info = engine_inspect(path, table, scope, budget)?
+            println_stdout(format_info(info, format), format)
         }
         .Head { path, table, offset, limit, columns, format, scope, budget } => {
             let cache = CsvCache.new()
-            let res = engine_sample_rows_cached(path, table, columns.view_of(), offset, limit, scope, budget, mut cache) catch {
-                BloodTableError { kind, message } => {
-                    std.sys.Stdio.eprintln("error [${ErrorKind.label(kind)}]: ${message}")
-                    return 1u8
-                }
-            }
-            let (dfmt, slice) = move res
-            println_stdout(format_row_slice(DatasetFormat.label(dfmt), slice, format))
+            let (dfmt, slice) = engine_sample_rows_cached(path, table, columns.view_of(), offset, limit, scope, budget, mut cache)?
+            println_stdout(format_row_slice(DatasetFormat.label(dfmt), slice, format), format)
         }
         .Stats { path, table, column, format, scope, budget } => {
             let cache = CsvCache.new()
-            let res = engine_column_stats_cached(path, table, column, scope, budget, mut cache) catch {
-                BloodTableError { kind, message } => {
-                    std.sys.Stdio.eprintln("error [${ErrorKind.label(kind)}]: ${message}")
-                    return 1u8
-                }
-            }
-            let (dfmt, stats) = move res
-            println_stdout(format_stats(DatasetFormat.label(dfmt), stats.view_of(), format))
+            let (dfmt, stats) = engine_column_stats_cached(path, table, column, scope, budget, mut cache)?
+            println_stdout(format_stats(DatasetFormat.label(dfmt), stats.view_of(), format), format)
         }
         .Query { path, table, pred, sum_col, sql, columns, offset, limit, format, scope, budget } => {
             let cache = CsvCache.new()
-            let qres = engine_query_cached(path, table, sql, pred, sum_col, columns.view_of(), offset, limit, scope, budget, mut cache) catch {
-                BloodTableError { kind, message } => {
-                    std.sys.Stdio.eprintln("error [${ErrorKind.label(kind)}]: ${message}")
-                    return 1u8
-                }
-            }
-            println_stdout(format_query(qres, format))
+            let qres = engine_query_cached(path, table, sql, pred, sum_col, columns.view_of(), offset, limit, scope, budget, mut cache)?
+            println_stdout(format_query(qres, format), format)
         }
         .Mcp { scope, budget } => run_mcp_server(scope, budget),
         .Open { path, table, scope, budget } => run_gui_open(path, table, scope, budget),

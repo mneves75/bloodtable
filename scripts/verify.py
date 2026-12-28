@@ -146,6 +146,11 @@ if __name__ == "__main__":
                                      ("query", "--column", "id"), ("head", "--columns", "id,")]:
             run(command, db, flag, value, status=2)
         run("mcp", "--root", root, "--allow-any-path", status=2)
+        controls = root / "controls.csv"
+        controls.write_text("name\nA\x1bB\n")
+        for fmt in ("table", "tsv"):
+            assert "\x1b" not in run("head", controls, "--format", fmt)
+        assert run("head", controls, "--format", "json")["rows"] == [["A\x1bB"]]
         pages(root)
         print("CLI options, CSV and TSV passed")
         for modern in (False, True):
