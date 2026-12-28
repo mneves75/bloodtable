@@ -145,7 +145,7 @@ priv fn read_sqlite_columns(mut db: bsqlite.Database, table_name: str) -> Vec<Co
 
 priv fn sqlite_count_rows(mut db: bsqlite.Database, table: str, budget: SafetyBudget) -> Option<u64> needs { std.sys.Fs } fails { BloodTableError } {
     let sql = "SELECT COUNT(*) FROM ${quote_sqlite_ident(table)}"
-    let result = step_sqlite_bounded(mut db, sql, table, 0u64, 1u64, budget)?
+    let result = sqlite_aggregate(mut db, sql, table, budget)?
     .Some(sqlite_read_count(result)?)
 }
 
@@ -154,6 +154,16 @@ priv fn sqlite_read_count(result: RowSlice) -> u64 fails { BloodTableError } {
         fail bt_err(.Corrupt, "missing SQLite count")
     }
     std.num.parse_u64(result.rows[0][0]) catch { _ => fail bt_err(.Corrupt, "invalid SQLite count") }
+}
+
+// Only generated COUNT/SUM statements without GROUP BY have exactly one result.
+// A single blocking step can exceed the budget. Release it after that row instead
+// of losing the result to a deadline check for a second row that cannot exist.
+priv fn sqlite_aggregate(
+    mut db: bsqlite.Database, sql: str, table: str, budget: SafetyBudget,
+    binding: Option<bsqlite.OwnedVal> = .None, deadline: Option<u64> = .None,
+) -> RowSlice needs { std.sys.Fs } fails { BloodTableError } {
+    step_sqlite_bounded(mut db, sql, table, 0u64, 1u64, budget, binding, deadline, true)?
 }
 
 /// Runs a single prepared read-only statement with hard row cap and wall-time deadline.
@@ -169,6 +179,7 @@ priv fn step_sqlite_bounded(
     budget: SafetyBudget,
     binding: Option<bsqlite.OwnedVal> = .None,
     deadline: Option<u64> = .None,
+    single_aggregate: bool = false,
 ) -> RowSlice needs { std.sys.Fs } fails { BloodTableError } {
     let deadline_ns = deadline ?? (std.perf.now_ns() + budget.max_sql_time_ms * 1_000_000u64)
     let st = db.prepare(sql) catch {
@@ -247,12 +258,13 @@ priv fn step_sqlite_bounded(
                     break
                 }
                 rows.push(row)
+                if single_aggregate { break }
                 seen += 1u64
             }
         }
     }
 
-    if timed_out || truncated || byte_overflow || step_err is .Some(_) {
+    if single_aggregate || timed_out || truncated || byte_overflow || step_err is .Some(_) {
         consume_stmt_end(bsqlite.Statement.cancel(move st, mut db))
     } else {
         consume_stmt_end(bsqlite.Statement.finish(move st, mut db))
@@ -373,14 +385,17 @@ pub fn sqlite_stats(
     table_opt: Option<str>,
     column: Option<str>,
     budget: SafetyBudget,
+    start: u64 = 0u64,
+    stop: u64 = std.u64.MAX,
 ) -> Vec<ColumnStats> needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
     let (db, _) = open_sqlite_readonly(resolved_path, budget)?
     defer bsqlite.Database.close(move db)
     let tables = list_sqlite_targets(mut db)?
     let (active, _) = resolve_sqlite_table(tables.view_of(), table_opt, resolved_path)?
     let cols = read_sqlite_columns(mut db, active)?
-    let first = 0u64
-    let end = cols.len()
+    let first = start
+    let end = if stop == std.u64.MAX { cols.len() } else { stop }
+    if first > end || end > cols.len() { fail bt_err(.InvalidQuery, "Invalid SQLite column range") }
     if column is .Some(name) {
         while first < end && cols[first].name != name { first += 1u64 }
         if first == end { fail bt_err(.InvalidQuery, "unknown column '${name}' in table '${active}'") }
@@ -399,7 +414,7 @@ pub fn sqlite_stats(
             sql.push_str(", COUNT(*) - COUNT(${c}), MIN(${c}), MAX(${c}), SUM(CASE WHEN typeof(${c}) IN ('integer','real') THEN ${c} ELSE NULL END)")
         }
         sql.push_str(" FROM ${quote_sqlite_ident(active)}")
-        let result = step_sqlite_bounded(mut db, sql.into_str_lossy(), active, 0u64, 1u64, budget)?
+        let result = sqlite_aggregate(mut db, sql.into_str_lossy(), active, budget)?
         if result.rows.len() != 1u64 || result.rows[0].len() != 1u64 + (next - first) * 4u64 {
             fail bt_err(.Corrupt, "incomplete SQLite statistics")
         }
@@ -510,7 +525,7 @@ pub fn sqlite_query(
     let source = " FROM ${qtbl}${where_clause}"
     let data_sql = "SELECT ${sel}${source} LIMIT ${limit + 1u64} OFFSET ${offset}"
     let slice = step_sqlite_bounded(mut db, data_sql, active, 0u64, limit, budget, binding, .Some(deadline))?
-    let totals = step_sqlite_bounded(mut db, "SELECT ${aggregate}${source}", active, 0u64, 1u64, budget, binding, .Some(deadline))?
+    let totals = sqlite_aggregate(mut db, "SELECT ${aggregate}${source}", active, budget, binding, .Some(deadline))?
     let matched = sqlite_read_count(totals)?
     let sum_val: Option<str> = if sum_col_opt is .Some(_) {
         if totals.rows[0].len() != 2u64 { fail bt_err(.Corrupt, "missing SQLite sum") }

@@ -39,25 +39,23 @@ priv fn csv_col_index(ds: CsvDataset, name: str) -> u64 fails { BloodTableError 
     }
 }
 
-priv fn resolve_csv_projection(
-    ds: CsvDataset,
-    requested: [str],
-) -> (Vec<u64>, Vec<str>) fails { BloodTableError } {
+priv fn resolve_csv_projection(ds: CsvDataset, requested: [str]) -> Vec<u64> fails { BloodTableError } {
     let idxs: Vec<u64> = []
-    let names: Vec<str> = []
     if requested.len() == 0u64 {
-        for i in 0..ds.columns.len() {
-            idxs.push(i)
-            names.push(ds.columns[i].name.clone())
-        }
-        return (idxs, names)
+        for i in 0..ds.columns.len() { idxs.push(i) }
+    } else {
+        for name in requested { idxs.push(csv_col_index(ds, name)?) }
     }
-    for name in requested {
-        let idx = csv_col_index(ds, name)?
-        idxs.push(idx)
-        names.push(ds.columns[idx].name.clone())
+    idxs
+}
+
+priv fn csv_projection_names(ds: CsvDataset, indices: [u64]) -> Vec<str> fails { BloodTableError } {
+    let names: Vec<str> = []
+    for i in indices {
+        if i >= ds.columns.len() { fail bt_err(.InvalidQuery, "Invalid CSV column index") }
+        names.push(ds.columns[i].name.clone())
     }
-    (idxs, names)
+    names
 }
 
 pub fn CsvDataset.from_owned(
@@ -189,7 +187,14 @@ pub fn CsvDataset.sample_rows(
     limit: u64,
     requested_cols: [str],
 ) -> RowSlice fails { BloodTableError } {
-    let (idxs, names) = resolve_csv_projection(ds, requested_cols)?
+    let indices = resolve_csv_projection(ds, requested_cols)?
+    ds.sample_rows_at(offset, limit, indices.view_of())?
+}
+
+pub fn CsvDataset.sample_rows_at(
+    ds: CsvDataset, offset: u64, limit: u64, idxs: [u64],
+) -> RowSlice fails { BloodTableError } {
+    let names = csv_projection_names(ds, idxs)?
     let rows: Vec<Vec<str>> = []
     if offset >= ds.row_count || limit == 0u64 {
         return RowSlice {
@@ -211,7 +216,7 @@ pub fn CsvDataset.sample_rows(
             e => fail bt_err(.Corrupt, "CSV row decode error in '${ds.path}': ${e}")
         }
         if nxt is .None { break }
-        rows.push(csv_project_row(rec, idxs.view_of(), ds.budget, mut remaining)?)
+        rows.push(csv_project_row(rec, idxs, ds.budget, mut remaining)?)
     }
     let truncated = offset + rows.len() < ds.row_count
     RowSlice {
@@ -349,14 +354,22 @@ pub fn CsvDataset.query(
     offset: u64,
     limit: u64,
 ) -> QueryResult fails { BloodTableError } {
+    let indices = resolve_csv_projection(ds, requested_cols)?
+    ds.query_at(pred_opt, sum_col_opt, indices.view_of(), offset, limit)?
+}
+
+pub fn CsvDataset.query_at(
+    ds: CsvDataset, pred_opt: Option<QueryPredicate>, sum_col_opt: Option<str>,
+    proj_idxs: [u64], offset: u64, limit: u64,
+) -> QueryResult fails { BloodTableError } {
     if pred_opt is .None && sum_col_opt is .None {
         return QueryResult {
             format: ds.format, table_name: "data", matched_count: ds.row_count,
-            slice: ds.sample_rows(offset, limit, requested_cols)?,
+            slice: ds.sample_rows_at(offset, limit, proj_idxs)?,
             sum_column: .None, sum_value: .None, note: "",
         }
     }
-    let (proj_idxs, proj_names) = resolve_csv_projection(ds, requested_cols)?
+    let proj_names = csv_projection_names(ds, proj_idxs)?
     let int_target: Option<i64> = match pred_opt {
         .Some(p) => if !p.quoted && is_pure_int_syntax(p.value) { try std.num.parse_i64(p.value) } else { .None },
         .None => .None,
@@ -400,7 +413,7 @@ pub fn CsvDataset.query(
             total.add(rec.field(si))
         }
         if matched >= offset && rows.len() < limit {
-            rows.push(csv_project_row(rec, proj_idxs.view_of(), ds.budget, mut remaining)?)
+            rows.push(csv_project_row(rec, proj_idxs, ds.budget, mut remaining)?)
         }
         matched += 1u64
     }

@@ -165,29 +165,6 @@ priv fn build_arrow_col_map(schema: arrow.Schema, sip_key: std.crypto.SipKey) ->
     m
 }
 
-priv fn resolve_arrow_proj(
-    schema: arrow.Schema,
-    col_map: std.SecureMap<str, u64>,
-    requested: [str],
-    path: str,
-) -> (Vec<u64>, Vec<str>) fails { BloodTableError } {
-    let idxs: Vec<u64> = []
-    let names: Vec<str> = []
-    if requested.len() == 0u64 {
-        for i in 0..schema.num_fields() {
-            idxs.push(i)
-            names.push(schema.fields[i].name.clone())
-        }
-        return (idxs, names)
-    }
-    for name in requested {
-        let idx = arrow_col_index(schema, col_map, name, path)?
-        idxs.push(idx)
-        names.push(schema.fields[idx].name.clone())
-    }
-    (idxs, names)
-}
-
 priv fn clone_arrow_schema(s: arrow.Schema) -> arrow.Schema {
     let fields: Vec<arrow.Field> = []
     for i in 0..s.num_fields() {
@@ -320,7 +297,7 @@ priv fn ArrowStats.new() -> ArrowStats {
     ArrowStats { values: ScalarStats { sum_i: parquet.I128.zero() } }
 }
 
-priv fn ArrowStats.observe(mut s: ArrowStats, cell: ArrowCell) fails { BloodTableError } {
+priv fn ArrowStats.observe(mut s: ArrowStats, cell: ArrowCell, skip_empty: bool = false) fails { BloodTableError } {
     match cell {
         .Null => s.values.nulls += 1u64,
         .Signed(v) => {
@@ -336,7 +313,7 @@ priv fn ArrowStats.observe(mut s: ArrowStats, cell: ArrowCell) fails { BloodTabl
             s.values.sum_i.add_assign(parquet.I128 { hi: 0i64, lo: v })
             if s.values.sum_i.hi < 0i64 { fail bt_err(.Budget, "Arrow sum exceeds signed 128-bit range") }
         }
-        .Text(value) => s.values.add(value, false),
+        .Text(value) => s.values.add(value, skip_empty),
     }
 }
 
@@ -558,6 +535,14 @@ pub fn arrow_all_column_stats_bytes(
     cur.stats(bytes, 0u64, n, budget.max_cell_bytes)?
 }
 
+pub fn arrow_range_stats_bytes(
+    bytes: [u8], format: DatasetFormat, start: u64, end: u64, budget: SafetyBudget,
+) -> Vec<ColumnStats> fails { BloodTableError } {
+    let cur = IpcCursor.open(bytes, format, budget)?
+    if start > end || end > cur.schema.num_fields() { fail bt_err(.InvalidQuery, "Invalid Arrow column range") }
+    cur.stats(bytes, start, end, budget.max_cell_bytes)?
+}
+
 pub fn arrow_query_bytes(
     path: str,
     bytes: [u8],
@@ -572,7 +557,34 @@ pub fn arrow_query_bytes(
 ) -> QueryResult fails { BloodTableError } {
     let cur = IpcCursor.open(bytes, format, budget)?
     let col_map = build_arrow_col_map(cur.schema, sip_key)
-    let (proj_idxs, proj_names) = resolve_arrow_proj(cur.schema, col_map, requested_cols, path)?
+    let indices: Vec<u64> = []
+    if requested_cols.len() == 0u64 {
+        for i in 0..cur.schema.num_fields() { indices.push(i) }
+    } else {
+        for name in requested_cols { indices.push(arrow_col_index(cur.schema, col_map, name, path)?) }
+    }
+    cur.query(path, bytes, format, pred_opt, sum_col_opt, indices.view_of(), offset, limit, budget, col_map)?
+}
+
+pub fn arrow_query_at_bytes(
+    path: str, bytes: [u8], format: DatasetFormat, pred_opt: Option<QueryPredicate>, sum_col_opt: Option<str>,
+    indices: [u64], offset: u64, limit: u64, budget: SafetyBudget, sip_key: std.crypto.SipKey,
+) -> QueryResult fails { BloodTableError } {
+    let cur = IpcCursor.open(bytes, format, budget)?
+    let col_map = build_arrow_col_map(cur.schema, sip_key)
+    cur.query(path, bytes, format, pred_opt, sum_col_opt, indices, offset, limit, budget, col_map)?
+}
+
+priv fn IpcCursor.query(
+    mut cur: IpcCursor, path: str, bytes: [u8], format: DatasetFormat,
+    pred_opt: Option<QueryPredicate>, sum_col_opt: Option<str>, proj_idxs: [u64],
+    offset: u64, limit: u64, budget: SafetyBudget, col_map: std.SecureMap<str, u64>,
+) -> QueryResult fails { BloodTableError } {
+    let proj_names: Vec<str> = []
+    for i in proj_idxs {
+        if i >= cur.schema.num_fields() { fail bt_err(.InvalidQuery, "Invalid Arrow column index") }
+        proj_names.push(cur.schema.fields[i].name.clone())
+    }
     let pred_idx: Option<u64> = match pred_opt {
         .Some(p) => .Some(arrow_col_index(cur.schema, col_map, p.column, path)?),
         .None => .None,
@@ -614,7 +626,7 @@ pub fn arrow_query_bytes(
                 if !arrow_pred_match(arrow_cell_at(batch.column(pi), ri), p) { continue }
             }
             if sum_idx is .Some(si) {
-                sum.observe(arrow_cell_at(batch.column(si), ri))?
+                sum.observe(arrow_cell_at(batch.column(si), ri), true)?
             }
             if matched >= offset && rows.len() < limit {
                 let row: Vec<str> = []

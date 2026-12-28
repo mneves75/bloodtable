@@ -13,9 +13,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-def cli(cmd, file, *args, reject=None):
+def cli(cmd, file, *args, reject=None, timeout=15):
     result = subprocess.run([sys.argv[1], cmd, file, *args, "--format", "json"],
-                            capture_output=True, text=True, timeout=15)
+                            capture_output=True, text=True, timeout=timeout)
     if reject:
         if result.returncode <= 0 or result.stdout or f"[{reject}]" not in result.stderr:
             raise AssertionError((result.args, result.returncode, result.stderr, result.stdout[:200]))
@@ -64,6 +64,29 @@ def sqlite_cases(root):
     check("explicit view", (page["rows"], page["total_rows"]), ([["42"]], None))
 
 
+def wal_case(root):
+    path = root / "live.db"
+    with closing(sqlite3.connect(path)) as db:
+        check("journal mode", db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        db.executescript("CREATE TABLE data (n INTEGER); INSERT INTO data VALUES (5), (7);")
+        files = path, Path(str(path) + "-wal")
+        before = [f.read_bytes() for f in files]
+        check("committed WAL data", cli("stats", path)["stats"][0]["sum"], "12")
+        check("database and WAL unchanged", [f.read_bytes() for f in files] == before, True)
+
+
+def large_aggregate(root):
+    # A generated aggregate can spend longer than the step budget producing its only row.
+    path = root / "large.db"
+    n, width = 700_000, 60
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE data (" + ",".join(f"c{i} INTEGER" for i in range(width)) + ")")
+        db.execute("WITH RECURSIVE r(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM r WHERE i<?) "
+                   "INSERT INTO data SELECT " + ",".join(f"i+{i}" for i in range(width)) + " FROM r", (n,))
+    check("large SQLite totals", [c["sum"] for c in cli("stats", path, timeout=90)["stats"]],
+          [str(n * (n + 1) // 2 + i * n) for i in range(width)])
+
+
 def group_cases(root):
     for width in (63, 64, 127):
         file = root / f"groups-{width}.db"
@@ -108,10 +131,17 @@ def arrow_cases(root, writer, reverse):
     quoted = cli("query", file, "--where", "t == '02'")
     check("quoted text", quoted["slice"]["rows"], [row for row in rows if row[2] == "02"])
     stats = cli("stats", file)["stats"]
+    check("IPC empty string differs from null", stats[2]["nulls"], 1)
     for index, data in ((1, signed), (0, values)):
         numbers = [n for n in data if n is not None]
         check("IPC stats", [stats[index][k] for k in ("count", "nulls", "min", "max", "sum")],
               [len(data), data.count(None), str(min(numbers)), str(max(numbers)), str(sum(numbers))])
+    blanks = root / "numeric-text.arrow"
+    data = pa.table({"text": ["1", "", None, "2"], "empty": ["", "", "", None]})
+    with writer(str(blanks), data.schema) as out:
+        out.write_table(data)
+    for name, expected in (("text", "3"), ("empty", None)):
+        check("IPC empty text in numeric sum", cli("query", blanks, "--sum", name)["sum_value"], expected)
     for op, threshold in ((">", 2), (">", 2**63 - 1), ("==", 2**64 - 1)):
         matches = [n for n in values if n is not None and (n > threshold if op == ">" else n == threshold)]
         query = cli("query", file, "--where", f"id {op} {threshold}", "--sum", "id",
@@ -127,7 +157,11 @@ if __name__ == "__main__":
     with TemporaryDirectory(dir=scratch) as directory:
         root = Path(directory)
         sqlite_cases(root)
+        wal_case(root)
         group_cases(root)
+        if "--large" in sys.argv[2:]:
+            large_aggregate(root)
+            print("SQLite large aggregate passed")
         print("SQLite passed")
         parquet_cases(root)
         print("Parquet passed")
