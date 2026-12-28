@@ -9,27 +9,29 @@ Use a local 0.1.0 executable and a release build of the candidate. The format an
 ```sh
 blood build --frozen --release bloodtable.main -o out/bloodtable
 python3 scripts/verify.py out/bloodtable
-python3 scripts/verify_formats.py out/bloodtable
+python3 scripts/verify_formats.py out/bloodtable --large
 python3 scripts/compare.py /path/to/0.1.0 out/bloodtable
 ```
 
 The [comparison](../scripts/compare.py) alternates order, excludes one warmup for each executable, and records seven samples per side and workload. Wall time includes spawning and fetching output. Peak resident memory uses the child process's high-water mark from `wait4`. File caches were warm. Times vary under load. The two binaries must return identical JSON bytes on every timed pair or the comparison stops. The path in Arrow metadata can vary between runs. Wrong results from 0.1.0 are checked separately against independent expected values.
 
+The optional `--large` check generates a 169 MiB database with 700,000 rows and validates all 60 column sums. Omit the flag for the quick smoke test. The [execution record](progress.md) separates this regression check from the timing comparisons.
+
 ## Paired release builds
 
 | Workload | 0.1.0 ms | Candidate ms | Time ratio | 0.1.0 MiB | Candidate MiB | Output bytes |
 |---|---:|---:|---:|---:|---:|---:|
-| CSV stats, 30k × 8 | 40.32 | 16.72 | 2.41× | 6.66 | 6.94 | 795 |
-| CSV stats, 30k × 64 | 621.56 | 53.30 | 11.66× | 14.58 | 14.83 | 6,225 |
-| CSV stats, 30k × 128 | 1745.70 | 89.09 | 19.60× | 39.64 | 23.84 | 12,461 |
-| CSV stats, 1k × 2,048 | 9294.39 | 64.69 | 143.68× | 16.36 | 16.70 | 200,057 |
-| CSV filter and sum, 500k × 8 | 46.62 | 33.69 | 1.38× | 40.23 | 24.56 | 325 |
-| CSV head, 2M × 8 | 45.83 | 27.58 | 1.66× | 192.22 | 80.36 | 739 |
-| CSV query page, 2M × 8 | 94.64 | 27.25 | 3.47× | 192.27 | 80.41 | 848 |
-| SQLite stats, 10k × 24 | 80.99 | 50.84 | 1.59× | 9.94 | 9.72 | 2,420 |
-| IPC info, 100 ZSTD batches | 84.53 | 72.46 | 1.17× | 89.89 | 15.59 | 633 |
-| IPC late page, 100 ZSTD batches | 66.24 | 64.76 | 1.02× | 15.50 | 15.75 | 1,209 |
-| IPC stats, 100 ZSTD batches | 864.87 | 126.72 | 6.83× | 89.94 | 15.64 | 826 |
+| CSV stats, 30k × 8 | 35.12 | 12.69 | 2.77× | 6.66 | 6.98 | 795 |
+| CSV stats, 30k × 64 | 454.13 | 40.69 | 11.16× | 14.56 | 14.80 | 6,225 |
+| CSV stats, 30k × 128 | 1407.35 | 71.20 | 19.76× | 39.62 | 23.84 | 12,461 |
+| CSV stats, 1k × 2,048 | 7463.68 | 53.06 | 140.68× | 16.38 | 16.70 | 200,057 |
+| CSV filter and sum, 500k × 8 | 29.58 | 23.55 | 1.26× | 40.23 | 24.61 | 325 |
+| CSV head, 2M × 8 | 31.05 | 19.78 | 1.57× | 192.20 | 80.33 | 739 |
+| CSV query page, 2M × 8 | 55.76 | 18.60 | 3.00× | 192.23 | 80.38 | 848 |
+| SQLite stats, 10k × 24 | 45.35 | 31.42 | 1.44× | 9.78 | 9.69 | 2,420 |
+| IPC info, 100 ZSTD batches | 75.81 | 63.31 | 1.20× | 89.91 | 15.62 | 633 |
+| IPC late page, 100 ZSTD batches | 74.27 | 71.39 | 1.04× | 15.53 | 15.73 | 1,209 |
+| IPC stats, 100 ZSTD batches | 1022.07 | 156.69 | 6.52× | 89.95 | 15.70 | 826 |
 
 Each row reports medians. The ratio is old time divided by candidate time. Values below one mean a slowdown. The very wide file is a scaling experiment. Its shape amplifies the cost of the old full-file pass per column. It does not predict the experience on a typical eight-column file.
 
@@ -45,4 +47,4 @@ Each row reports medians. The ratio is old time divided by candidate time. Value
 
 The application sends no network requests. The timed results above have identical output sizes. [MCP column projection](measurements.md#local-transport) reduces local pipe bytes when the caller needs fewer columns. Those requests ask for different results. No 50% reduction in equivalent response sizes was established.
 
-The build machine was locked. The signing machine reported 180 draws at scale 2 in two runs. A separate window observer could not confirm on-screen visibility in either run. The native runner rejected header-only input and completed populated draws. Scene tests exercise navigation and control positions at 600 and 1,280 points. No display FPS, visible interaction latency, Linux runtime or system-wide 100× improvement is claimed.
+The macOS screen was locked. The native runner rejected header-only input and completed populated draws. Scene tests exercise navigation and control positions at 375, 600 and 1,280 points. No display FPS, visible interaction latency, Linux runtime or system-wide 100× improvement is claimed.
