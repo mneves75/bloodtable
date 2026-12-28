@@ -65,6 +65,8 @@ test "csv column_stats downgrades cleanly on late text overflow and NaN" {
     assert !eval_cell_predicate("", .Ne, "10", false)
     assert !eval_cell_predicate("abc", .Lt, "10", false)
     assert eval_cell_predicate("007", .Eq, "007", true)
+    // Out-of-range integer target must not round into i64 equality via f64.
+    assert !eval_cell_predicate("9223372036854775807", .Eq, "9223372036854775808", false)
 }
 
 test "csv query filters rows and computes optional exact sum" {

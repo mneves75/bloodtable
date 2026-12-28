@@ -214,6 +214,11 @@ pub fn gui_load_initial(
                 .Some(n) => "Showing first ${rc} of ${n} rows (table '${info.table_name}')",
                 .None => "Showing ${rc} rows (table '${info.table_name}')",
             }
+            let sq_note = if info.columns.len() > 64u64 {
+                "${total_note} | stats capped at first 64 cols"
+            } else {
+                total_note
+            }
             GuiState {
                 path: resolved,
                 scope: scope.clone(),
@@ -231,7 +236,7 @@ pub fn gui_load_initial(
                 filtered_rows: .None,
                 csv_stats: [],
                 table_index: t_idx,
-                status_note: total_note,
+                status_note: sq_note,
             }
         }
         .ArrowFile | .ArrowStream => {

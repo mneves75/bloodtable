@@ -69,6 +69,8 @@ pub struct SafetyBudget {
     pub max_sql_time_ms: u64 = 5000u64
     pub max_mcp_message_bytes: u64 = 4194304u64
     pub max_mcp_response_bytes: u64 = 524288u64
+    pub max_result_bytes: u64 = 4194304u64
+    pub max_sqlite_columns: u32 = 256u32
     pub max_cell_bytes: u64 = 4096u64
     pub max_arrow_message_bytes: u64 = 67108864u64
     pub max_arrow_decompressed_bytes: u64 = 268435456u64

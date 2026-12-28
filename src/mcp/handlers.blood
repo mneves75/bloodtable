@@ -52,14 +52,15 @@ pub fn handle_mcp_tool(
     budget: SafetyBudget,
     mut cache: CsvCache,
 ) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Random } {
+    let b = SafetyBudget { max_result_bytes: budget.max_mcp_response_bytes, ..budget }
     if name == "inspect_dataset" {
         let args = call.decode<InspectArgs>() catch {
             bad => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}")
         }
-        let info = engine_inspect_cached(args.path, args.table, scope, budget, mut cache) catch {
+        let info = engine_inspect_cached(args.path, args.table, scope, b, mut cache) catch {
             BloodTableError { kind, message } => return mcp.Tool.Result.error("[${ErrorKind.label(kind)}] ${message}")
         }
-        return bounded_mcp_text(format_info_json(info), budget.max_mcp_response_bytes)
+        return bounded_mcp_text(format_info_json(info), b.max_mcp_response_bytes)
     }
     if name == "sample_rows" {
         let args = call.decode<SampleArgs>() catch {
@@ -67,28 +68,28 @@ pub fn handle_mcp_tool(
         }
         let offset = args.offset ?? 0u64
         let limit = args.limit ?? 50u64
-        if limit == 0u64 || limit > budget.max_rows_mcp {
-            return mcp.Tool.Result.error("[invalid_args] limit must be in 1..=${budget.max_rows_mcp}")
+        if limit == 0u64 || limit > b.max_rows_mcp {
+            return mcp.Tool.Result.error("[invalid_args] limit must be in 1..=${b.max_rows_mcp}")
         }
         let cols: Vec<str> = match args.columns {
             .Some(cs) => cs,
             .None => [],
         }
-        let res = engine_sample_rows_cached(args.path, args.table, cols.view_of(), offset, limit, scope, budget, mut cache) catch {
+        let res = engine_sample_rows_cached(args.path, args.table, cols.view_of(), offset, limit, scope, b, mut cache) catch {
             BloodTableError { kind, message } => return mcp.Tool.Result.error("[${ErrorKind.label(kind)}] ${message}")
         }
         let (dfmt, slice) = move res
-        return bounded_mcp_text(format_row_slice_json(DatasetFormat.label(dfmt), slice), budget.max_mcp_response_bytes)
+        return bounded_mcp_text(format_row_slice_json(DatasetFormat.label(dfmt), slice), b.max_mcp_response_bytes)
     }
     if name == "column_stats" {
         let args = call.decode<StatsArgs>() catch {
             bad => return mcp.Tool.Result.error("invalid arguments: ${bad.format()}")
         }
-        let res = engine_column_stats_cached(args.path, args.table, args.column, scope, budget, mut cache) catch {
+        let res = engine_column_stats_cached(args.path, args.table, args.column, scope, b, mut cache) catch {
             BloodTableError { kind, message } => return mcp.Tool.Result.error("[${ErrorKind.label(kind)}] ${message}")
         }
         let (dfmt, stats) = move res
-        return bounded_mcp_text(format_stats_json(DatasetFormat.label(dfmt), stats.view_of()), budget.max_mcp_response_bytes)
+        return bounded_mcp_text(format_stats_json(DatasetFormat.label(dfmt), stats.view_of()), b.max_mcp_response_bytes)
     }
     if name == "query_dataset" {
         let args = call.decode<QueryArgs>() catch {
@@ -96,8 +97,8 @@ pub fn handle_mcp_tool(
         }
         let offset = args.offset ?? 0u64
         let limit = args.limit ?? 50u64
-        if limit == 0u64 || limit > budget.max_rows_mcp {
-            return mcp.Tool.Result.error("[invalid_args] limit must be in 1..=${budget.max_rows_mcp}")
+        if limit == 0u64 || limit > b.max_rows_mcp {
+            return mcp.Tool.Result.error("[invalid_args] limit must be in 1..=${b.max_rows_mcp}")
         }
         let pred: Option<QueryPredicate> = match args.where_expr {
             .Some(w) => {
@@ -112,10 +113,10 @@ pub fn handle_mcp_tool(
             .Some(cs) => cs,
             .None => [],
         }
-        let qres = engine_query_cached(args.path, args.table, args.sql, pred, args.sum_column, cols.view_of(), offset, limit, scope, budget, mut cache) catch {
+        let qres = engine_query_cached(args.path, args.table, args.sql, pred, args.sum_column, cols.view_of(), offset, limit, scope, b, mut cache) catch {
             BloodTableError { kind, message } => return mcp.Tool.Result.error("[${ErrorKind.label(kind)}] ${message}")
         }
-        return bounded_mcp_text(format_query_json(qres), budget.max_mcp_response_bytes)
+        return bounded_mcp_text(format_query_json(qres), b.max_mcp_response_bytes)
     }
     mcp.Tool.Result.error("unknown tool: ${name}")
 }

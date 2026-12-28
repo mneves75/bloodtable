@@ -127,9 +127,7 @@ pub fn gui_update_pure(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiM
             s.filter_text = ""
             gui_apply_filter(mut s)
         }
-        .SwitchNextTable => {
-            s.status_note = "Use live viewer to reload next SQLite table"
-        }
+        .SwitchNextTable => ()
         .SetMode { mode } => {
             s.mode = mode
             if mode is .SchemaStats {

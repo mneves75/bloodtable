@@ -283,16 +283,17 @@ pub fn eval_cell_predicate(cell: str, op: QueryOp, target: str, quoted: bool = f
     if quoted {
         return cmp_ordering_matches(compare_str_lex(cell, target), op)
     }
-    let ti: Option<i64> = try std.num.parse_i64(target)
-    if ti is .Some(b) {
+    if is_pure_int_syntax(target) {
+        let ti: Option<i64> = try std.num.parse_i64(target)
+        let .Some(b) = ti else { return false }
         let ci: Option<i64> = try std.num.parse_i64(cell)
         if ci is .Some(a) {
             let ord = if a < b { -1i64 } else if a > b { 1i64 } else { 0i64 }
             return cmp_ordering_matches(ord, op)
         }
+        if is_pure_int_syntax(cell) { return false }
         let cf = parse_finite_f64(cell)
         if cf is .Some(af) {
-            if is_pure_int_syntax(cell) { return false }
             let bf = b.to_f64()
             let ord = if af < bf { -1i64 } else if af > bf { 1i64 } else { 0i64 }
             return cmp_ordering_matches(ord, op)
@@ -362,11 +363,9 @@ pub fn CsvDataset.column_stats_at(ds: CsvDataset, col_idx: u64, col_name: str) -
             if compare_str_lex(raw_cell, min_s) < 0i64 { min_s = raw_cell.clone() }
             if compare_str_lex(raw_cell, max_s) > 0i64 { max_s = raw_cell.clone() }
         }
-        let cell_is_i64 = false
         let pi: Option<i64> = try std.num.parse_i64(raw_cell)
         match pi {
             .Some(v) => {
-                cell_is_i64 = true
                 if all_int {
                     if !has_any {
                         min_i = v
@@ -386,7 +385,6 @@ pub fn CsvDataset.column_stats_at(ds: CsvDataset, col_idx: u64, col_name: str) -
                 }
             }
         }
-        let _ = cell_is_i64
         if all_float {
             match parse_finite_f64(raw_cell) {
                 .Some(fv) => {

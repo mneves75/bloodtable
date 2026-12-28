@@ -37,9 +37,15 @@ pub fn RootScope.check_path(
         fail bt_err(.Security, "dataset path contains NUL byte")
     }
     let resolved = std.path.resolve(raw_path) catch {
-        std.sys.IoError { kind, path } => match kind {
-            .NotFound => fail bt_err(.NotFound, "file not found: ${path}"),
-            _ => fail bt_err(.Io, "cannot resolve '${path}': ${kind}"),
+        std.sys.IoError { kind, path } => {
+            if !scope.allow_any {
+                // Avoid leaking existence of paths outside --root as NotFound vs Security.
+                fail bt_err(.Security, "path denied or not accessible within allowed --root scope")
+            }
+            match kind {
+                .NotFound => fail bt_err(.NotFound, "file not found: ${path}"),
+                _ => fail bt_err(.Io, "cannot resolve '${path}': ${kind}"),
+            }
         }
     }
     if scope.allow_any {
@@ -85,8 +91,9 @@ pub fn read_file_bounded_nofollow(
     }
 }
 
-/// Checks a SQLite file and any existing `-wal`, `-shm`, `-journal` sidecars are regular non-symlinks.
-pub fn check_sqlite_files_regular(resolved_db: str) -> std.sys.Stat needs { std.sys.Fs } fails { BloodTableError } {
+/// Checks a SQLite file and any existing `-wal`, `-shm`, `-journal` sidecars are regular non-symlinks
+/// and stay within `budget.max_file_bytes`.
+pub fn check_sqlite_files_regular(resolved_db: str, budget: SafetyBudget) -> std.sys.Stat needs { std.sys.Fs } fails { BloodTableError } {
     let db_stat = std.sys.Fs.lstat(resolved_db) catch {
         std.sys.IoError { kind, path } => match kind {
             .NotFound => fail bt_err(.NotFound, "database not found: ${path}"),
@@ -96,6 +103,9 @@ pub fn check_sqlite_files_regular(resolved_db: str) -> std.sys.Stat needs { std.
     if !(db_stat.kind is .File) {
         fail bt_err(.Security, "refusing non-regular or symlink SQLite database: ${resolved_db}")
     }
+    if db_stat.len > budget.max_file_bytes {
+        fail bt_err(.Budget, "SQLite database exceeds max_file_bytes (${budget.max_file_bytes} B): ${resolved_db}")
+    }
     let suffixes: [str; 3] = ["-wal", "-shm", "-journal"]
     for suf in suffixes {
         let sidecar = "${resolved_db}${suf}"
@@ -103,6 +113,9 @@ pub fn check_sqlite_files_regular(resolved_db: str) -> std.sys.Stat needs { std.
         if sc_res is .Ok(sc_st) {
             if !(sc_st.kind is .File) {
                 fail bt_err(.Security, "refusing symlink or non-regular SQLite sidecar: ${sidecar}")
+            }
+            if sc_st.len > budget.max_file_bytes {
+                fail bt_err(.Budget, "SQLite sidecar exceeds max_file_bytes (${budget.max_file_bytes} B): ${sidecar}")
             }
         }
     }

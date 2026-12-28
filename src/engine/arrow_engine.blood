@@ -56,8 +56,16 @@ priv fn arrow_columns_of(schema: arrow.Schema) -> Vec<ColumnInfo> {
 
 priv fn format_decimal128_scaled(lo: u64, hi: i64, scale: i8) -> str {
     let raw = i128_decimal_str(parquet.I128 { lo, hi })
-    if scale <= 0i8 {
+    if scale == 0i8 {
         return raw
+    }
+    if scale < 0i8 {
+        if raw == "0" { return raw }
+        let b = std.bytes.Bytes.new()
+        b.push_str(raw)
+        let zeros = (0i64 - scale.to_i64()).to_u64()
+        for _ in 0..zeros { b.push_byte('0') }
+        return b.into_str_lossy()
     }
     let sc = scale.to_u64()
     let neg = raw.starts_with("-")

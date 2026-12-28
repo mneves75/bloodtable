@@ -27,8 +27,8 @@ priv fn format_sqlite_val(v: bsqlite.OwnedVal, max_bytes: u64) -> str {
     }
 }
 
-priv fn open_sqlite_readonly(resolved_path: str) -> (bsqlite.Database, std.sys.Stat) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
-    let st = check_sqlite_files_regular(resolved_path)?
+priv fn open_sqlite_readonly(resolved_path: str, budget: SafetyBudget) -> (bsqlite.Database, std.sys.Stat) needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
+    let st = check_sqlite_files_regular(resolved_path, budget)?
     let key = std.crypto.SipKey.random() catch {
         e => fail bt_err(.Io, "failed generating random SipKey: ${e}")
     }
@@ -59,23 +59,32 @@ priv fn list_sqlite_targets(mut db: bsqlite.Database) -> Vec<TableSummary> needs
     out
 }
 
-priv fn resolve_sqlite_table(tables: [TableSummary], requested: Option<str>, path: str) -> str fails { BloodTableError } {
+priv fn resolve_sqlite_table(tables: [TableSummary], requested: Option<str>, path: str) -> (str, str) fails { BloodTableError } {
     if tables.len() == 0u64 {
         fail bt_err(.NotFound, "no tables or views found in SQLite database '${path}'")
     }
     match requested {
         .Some(want) => {
             if want.is_empty() {
-                return tables[0].name.clone()
+                if tables[0].kind != "table" {
+                    fail bt_err(.InvalidQuery, "no base tables found in '${path}'; pass --table <view> explicitly")
+                }
+                return (tables[0].name.clone(), tables[0].kind.clone())
             }
             for t in tables {
                 if t.name == want {
-                    return t.name.clone()
+                    return (t.name.clone(), t.kind.clone())
                 }
             }
             fail bt_err(.NotFound, "table or view '${want}' not found in '${path}'")
         }
-        .None => tables[0].name.clone()
+        .None => {
+            // Never auto-select or auto-execute a potentially expensive view.
+            if tables[0].kind != "table" {
+                fail bt_err(.InvalidQuery, "no base tables found in '${path}'; pass --table <view> explicitly")
+            }
+            (tables[0].name.clone(), tables[0].kind.clone())
+        }
     }
 }
 
@@ -123,17 +132,24 @@ priv fn read_sqlite_columns(mut db: bsqlite.Database, table_name: str) -> Vec<Co
 
 priv fn sqlite_count_rows(mut db: bsqlite.Database, table_name: str, deadline_ns: u64) -> Option<u64> needs { std.sys.Fs } {
     let qname = quote_sqlite_ident(table_name)
-    let st_opt: Option<bsqlite.Statement> = try db.prepare("SELECT COUNT(*) FROM ${qname}")
-    let .Some(st) = st_opt else { return .None }
+    let st = db.prepare("SELECT COUNT(*) FROM ${qname}") catch { _ => return .None }
     let res: Option<u64> = .None
     if std.perf.now_ns() <= deadline_ns {
-        let step_opt: Option<bsqlite.StepResult> = try st.step(mut db)
-        if step_opt is .Some(.Row) {
-            let v_opt: Option<view bsqlite.OwnedVal> = try st.column(0u32)
-            if v_opt is .Some(v) {
-                if v.as_i64() is .Some(n) && n >= 0i64 {
-                    res = .Some(n.to_u64())
+        let step_r = st.step(mut db) catch {
+            _ => {
+                consume_stmt_end(bsqlite.Statement.cancel(move st, mut db))
+                return .None
+            }
+        }
+        if step_r is .Row {
+            let v = st.column(0u32) catch {
+                _ => {
+                    consume_stmt_end(bsqlite.Statement.cancel(move st, mut db))
+                    return .None
                 }
+            }
+            if v.as_i64() is .Some(n) && n >= 0i64 {
+                res = .Some(n.to_u64())
             }
         }
     }
@@ -158,6 +174,10 @@ priv fn step_sqlite_bounded(
         e => fail bt_err(.InvalidQuery, "SQL prepare failed: ${e}")
     }
     let cc = st.column_count()
+    if cc > budget.max_sqlite_columns {
+        consume_stmt_end(bsqlite.Statement.cancel(move st, mut db))
+        fail bt_err(.Budget, "SQL query returned ${cc} columns, exceeding max_sqlite_columns (${budget.max_sqlite_columns})")
+    }
     let columns: Vec<str> = []
     for ci in 0..cc {
         let cname = stmt_col_str(st, ci, false)
@@ -166,6 +186,8 @@ priv fn step_sqlite_bounded(
     let rows: Vec<Vec<str>> = []
     let truncated = false
     let timed_out = false
+    let byte_overflow = false
+    let total_bytes = 0u64
     let step_err: Option<str> = .None
     let seen = 0u64
 
@@ -193,12 +215,22 @@ priv fn step_sqlite_bounded(
                 }
                 let row: Vec<str> = []
                 for ci in 0..cc {
-                    let cell_r: Option<view bsqlite.OwnedVal> = try st.column(ci)
-                    let cell = match cell_r {
-                        .Some(v) => format_sqlite_val(v, budget.max_cell_bytes),
-                        .None => "",
+                    let cell_r = st.column(ci) catch {
+                        e => {
+                            step_err = .Some("${e}")
+                            break
+                        }
+                    }
+                    let cell = format_sqlite_val(cell_r, budget.max_cell_bytes)
+                    total_bytes += cell.len() + 4u64
+                    if total_bytes > budget.max_result_bytes {
+                        byte_overflow = true
+                        break
                     }
                     row.push(cell)
+                }
+                if byte_overflow || step_err is .Some(_) {
+                    break
                 }
                 rows.push(row)
                 seen += 1u64
@@ -206,7 +238,7 @@ priv fn step_sqlite_bounded(
         }
     }
 
-    if timed_out || truncated || step_err is .Some(_) {
+    if timed_out || truncated || byte_overflow || step_err is .Some(_) {
         consume_stmt_end(bsqlite.Statement.cancel(move st, mut db))
     } else {
         consume_stmt_end(bsqlite.Statement.finish(move st, mut db))
@@ -214,6 +246,9 @@ priv fn step_sqlite_bounded(
 
     if timed_out {
         fail bt_err(.Budget, "SQL query exceeded max_sql_time_ms (${budget.max_sql_time_ms} ms)")
+    }
+    if byte_overflow {
+        fail bt_err(.Budget, "SQL result exceeded max_result_bytes (${budget.max_result_bytes} B); narrow columns or limit")
     }
     if step_err is .Some(msg) {
         fail bt_err(.InvalidQuery, "SQL execution failed: ${msg}")
@@ -234,13 +269,22 @@ pub fn sqlite_inspect(
     table_opt: Option<str>,
     budget: SafetyBudget,
 ) -> DatasetInfo needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
-    let (db, db_stat) = open_sqlite_readonly(resolved_path)?
+    let (db, db_stat) = open_sqlite_readonly(resolved_path, budget)?
     defer bsqlite.Database.close(move db)
     let tables = list_sqlite_targets(mut db)?
-    let active = resolve_sqlite_table(tables.view_of(), table_opt, resolved_path)?
+    let (active, active_kind) = resolve_sqlite_table(tables.view_of(), table_opt, resolved_path)?
     let columns = read_sqlite_columns(mut db, active)?
     let deadline_ns = std.perf.now_ns() + budget.max_sql_time_ms * 1_000_000u64
-    let rc = sqlite_count_rows(mut db, active, deadline_ns)
+    let rc: Option<u64> = if active_kind == "table" {
+        sqlite_count_rows(mut db, active, deadline_ns)
+    } else {
+        .None
+    }
+    let note = if active_kind == "table" {
+        "read-only via bsqlite open_with_key (random SipKey)"
+    } else {
+        "skipped auto COUNT(*) for view; query explicitly to count"
+    }
     DatasetInfo {
         path: resolved_path.clone(),
         format: .Sqlite,
@@ -251,7 +295,7 @@ pub fn sqlite_inspect(
         batch_count: 0u64,
         row_group_count: 0u64,
         columns,
-        note: "read-only via bsqlite open_with_key (random SipKey)",
+        note,
     }
 }
 
@@ -288,10 +332,10 @@ pub fn sqlite_sample_rows(
     limit: u64,
     budget: SafetyBudget,
 ) -> RowSlice needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
-    let (db, _) = open_sqlite_readonly(resolved_path)?
+    let (db, _) = open_sqlite_readonly(resolved_path, budget)?
     defer bsqlite.Database.close(move db)
     let tables = list_sqlite_targets(mut db)?
-    let active = resolve_sqlite_table(tables.view_of(), table_opt, resolved_path)?
+    let (active, active_kind) = resolve_sqlite_table(tables.view_of(), table_opt, resolved_path)?
     let cols = read_sqlite_columns(mut db, active)?
     let sel = build_sqlite_select_list(cols.view_of(), requested_cols)?
     let qtbl = quote_sqlite_ident(active)
@@ -299,7 +343,11 @@ pub fn sqlite_sample_rows(
     let sql = "SELECT ${sel} FROM ${qtbl} LIMIT ${fetch_lim} OFFSET ${offset}"
     let slice = step_sqlite_bounded(mut db, sql, active, 0u64, limit, budget)?
     let deadline_ns = std.perf.now_ns() + budget.max_sql_time_ms * 1_000_000u64
-    let total = sqlite_count_rows(mut db, active, deadline_ns)
+    let total: Option<u64> = if active_kind == "table" {
+        sqlite_count_rows(mut db, active, deadline_ns)
+    } else {
+        .None
+    }
     RowSlice {
         table_name: slice.table_name,
         columns: slice.columns,
@@ -317,10 +365,10 @@ pub fn sqlite_column_stats(
     col_name: str,
     budget: SafetyBudget,
 ) -> ColumnStats needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
-    let (db, _) = open_sqlite_readonly(resolved_path)?
+    let (db, _) = open_sqlite_readonly(resolved_path, budget)?
     defer bsqlite.Database.close(move db)
     let tables = list_sqlite_targets(mut db)?
-    let active = resolve_sqlite_table(tables.view_of(), table_opt, resolved_path)?
+    let (active, _) = resolve_sqlite_table(tables.view_of(), table_opt, resolved_path)?
     let cols = read_sqlite_columns(mut db, active)?
     let col_type = ""
     let found = false
@@ -395,7 +443,7 @@ pub fn sqlite_query(
     limit: u64,
     budget: SafetyBudget,
 ) -> QueryResult needs { std.sys.Fs, std.sys.Random } fails { BloodTableError } {
-    let (db, _) = open_sqlite_readonly(resolved_path)?
+    let (db, _) = open_sqlite_readonly(resolved_path, budget)?
     defer bsqlite.Database.close(move db)
 
     if sql_opt is .Some(raw_sql) {
@@ -413,7 +461,7 @@ pub fn sqlite_query(
     }
 
     let tables = list_sqlite_targets(mut db)?
-    let active = resolve_sqlite_table(tables.view_of(), table_opt, resolved_path)?
+    let (active, _) = resolve_sqlite_table(tables.view_of(), table_opt, resolved_path)?
     let cols = read_sqlite_columns(mut db, active)?
     let sel = build_sqlite_select_list(cols.view_of(), requested_cols)?
     let qtbl = quote_sqlite_ident(active)
@@ -447,6 +495,10 @@ pub fn sqlite_query(
         }
     }
     let cc = st.column_count()
+    if cc > budget.max_sqlite_columns {
+        consume_stmt_end(bsqlite.Statement.cancel(move st, mut db))
+        fail bt_err(.Budget, "SQL query returned ${cc} columns, exceeding max_sqlite_columns (${budget.max_sqlite_columns})")
+    }
     let col_names: Vec<str> = []
     for ci in 0..cc {
         let cn = stmt_col_str(st, ci, false)
@@ -455,6 +507,9 @@ pub fn sqlite_query(
     let rows: Vec<Vec<str>> = []
     let truncated = false
     let timed_out = false
+    let byte_overflow = false
+    let total_bytes = 0u64
+    let col_err: Option<str> = .None
     while true {
         if std.perf.now_ns() > deadline_ns {
             timed_out = true
@@ -475,24 +530,40 @@ pub fn sqlite_query(
                 }
                 let row: Vec<str> = []
                 for ci in 0..cc {
-                    let cell_r: Option<view bsqlite.OwnedVal> = try st.column(ci)
-                    let cell = match cell_r {
-                        .Some(v) => format_sqlite_val(v, budget.max_cell_bytes),
-                        .None => "",
+                    let cv = st.column(ci) catch {
+                        e => {
+                            col_err = .Some("${e}")
+                            break
+                        }
+                    }
+                    let cell = format_sqlite_val(cv, budget.max_cell_bytes)
+                    total_bytes += cell.len() + 4u64
+                    if total_bytes > budget.max_result_bytes {
+                        byte_overflow = true
+                        break
                     }
                     row.push(cell)
+                }
+                if byte_overflow || col_err is .Some(_) {
+                    break
                 }
                 rows.push(row)
             }
         }
     }
-    if timed_out || truncated {
+    if timed_out || truncated || byte_overflow || col_err is .Some(_) {
         consume_stmt_end(bsqlite.Statement.cancel(move st, mut db))
     } else {
         consume_stmt_end(bsqlite.Statement.finish(move st, mut db))
     }
     if timed_out {
         fail bt_err(.Budget, "SQL query exceeded max_sql_time_ms (${budget.max_sql_time_ms} ms)")
+    }
+    if byte_overflow {
+        fail bt_err(.Budget, "SQL result exceeded max_result_bytes (${budget.max_result_bytes} B); narrow columns or limit")
+    }
+    if col_err is .Some(msg) {
+        fail bt_err(.InvalidQuery, "SQL column read failed: ${msg}")
     }
 
     // Count matches and optional sum using bound parameter.
