@@ -8,7 +8,7 @@ pub fn run_gui_open(
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, ui.WindowHost } {
     let state = gui_load_initial(path, table_opt, scope, budget) catch {
         BloodTableError { kind, message } => {
-            std.sys.Stdio.eprintln("error [${ErrorKind.label(kind)}]: ${message}")
+            std.sys.Stdio.eprintln(terminal_text("error [${ErrorKind.label(kind)}]: ${message}"))
             return 1u8
         }
     }

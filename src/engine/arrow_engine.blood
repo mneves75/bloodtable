@@ -338,6 +338,10 @@ priv fn IpcCursor.stats(mut cur: IpcCursor, bytes: [u8], start: u64, end: u64, c
         let .Some(batch) = cur.next(bytes)? else { break }
         for i in start..end {
             let arr = batch.column(i)
+            if arr is .Null(_) {
+                stats[i - start].values.nulls += arr.len()
+                continue
+            }
             for row in 0..arr.len() {
                 stats[i - start].observe(arrow_cell_at(arr, row))?
             }
@@ -607,7 +611,15 @@ priv fn IpcCursor.query(
         // Keep validating later batches even if the requested page is complete.
         let nr = batch.num_rows()
         let start = 0u64
-        if predicate is .None && sum_idx is .None {
+        if predicate is .Some(_) && pred_idx is .Some(pi) && batch.column(pi) is .Null(_) {
+            continue
+        }
+        let sum_all_null = sum_idx is .Some(si) && batch.column(si) is .Null(_)
+        let fast_skip = predicate is .None && (sum_idx is .None || sum_all_null)
+        if fast_skip {
+            if sum_all_null {
+                sum.values.nulls += nr
+            }
             if rows.len() >= limit || matched + nr <= offset {
                 matched += nr
                 continue
@@ -618,14 +630,14 @@ priv fn IpcCursor.query(
             }
         }
         for ri in start..nr {
-            if predicate is .None && sum_idx is .None && rows.len() == limit {
+            if fast_skip && rows.len() == limit {
                 matched += nr - ri
                 break
             }
             if predicate is .Some(p) && pred_idx is .Some(pi) {
                 if !arrow_pred_match(arrow_cell_at(batch.column(pi), ri), p) { continue }
             }
-            if sum_idx is .Some(si) {
+            if sum_idx is .Some(si) && !sum_all_null {
                 sum.observe(arrow_cell_at(batch.column(si), ri), true)?
             }
             if matched >= offset && rows.len() < limit {

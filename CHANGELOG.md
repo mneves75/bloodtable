@@ -2,6 +2,13 @@
 
 All notable changes to BloodTable are documented in this file.
 
+## [0.2.1] - 2026-12-29
+
+- Escape terminal control sequences on `open` and `bench-ui` stderr errors (`F-01`).
+- Sanitize `table_name` in TSV `info` output and names/extrema in `table` output against raw newlines/tabs (`F-02`).
+- Escape DEL (`0x7F`) and UTF-8 C1 controls (`U+0080`–`U+009F`) in JSON output while preserving exact decoded values (`N-01`).
+- Handle Arrow `Null` columns in O(1) inside `IpcCursor.stats` and `IpcCursor.query` so tiny crafted files with huge Null-column lengths cannot stall processing (`N-02`).
+
 ## [0.2.0] - 2026-12-28
 
 - CLI options now fail explicitly on commands that cannot honor them. SQL is exclusive with structured query options in both CLI and MCP.

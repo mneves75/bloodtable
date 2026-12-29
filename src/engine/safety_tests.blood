@@ -106,3 +106,27 @@ test "predicate parser supports standard comparison operators" {
     let bad = try parse_predicate("region ~ 5")
     assert bad is .Err(_)
 }
+
+test "formatters sanitize newlines tabs and C1 DEL controls" {
+    let jb = std.bytes.Bytes.new()
+    push_json_str(mut jb, "a\u{7f}b\u{9b}c")
+    assert jb.into_str_lossy() == "\"a\\u007fb\\u009bc\""
+
+    let info = DatasetInfo {
+        path: "p\nq.sqlite",
+        format: .Sqlite,
+        byte_len: 10u64,
+        table_name: "bad\nline\ttab",
+        tables: [TableSummary { name: "bad\nline\ttab", kind: "table", row_count: .Some(1u64) }],
+        row_count: .Some(1u64),
+        batch_count: 0u64,
+        row_group_count: 0u64,
+        columns: [ColumnInfo { name: "c\n1", type_label: "TEXT", nullable: true }],
+        note: "",
+    }
+    let tsv = format_info(info, .Tsv)
+    assert tsv.contains("table\tbad line tab\n")
+    let tbl = format_info(info, .Table)
+    assert tbl.contains("table:      bad\\nline\ttab\n")
+    assert tbl.contains("  - c\\n1: TEXT (nullable)\n")
+}

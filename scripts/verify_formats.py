@@ -173,3 +173,25 @@ if __name__ == "__main__":
             for reverse in (False, True):
                 arrow_cases(root, writer, reverse)
             print(f"{writer.__name__} passed in both orders")
+        # N-02: tiny Arrow IPC file with huge Null-column length must finish quickly in O(1)
+        import struct
+        null_base = root / "null_5.arrow"
+        tbl = pa.table({"n": pa.nulls(5)})
+        with pa.ipc.new_file(str(null_base), tbl.schema) as out:
+            out.write_table(tbl)
+        raw = bytearray(null_base.read_bytes())
+        pat = struct.pack("<q", 5)
+        for i in range(100, len(raw) - 8):
+            if raw[i:i + 8] == pat:
+                raw[i:i + 8] = struct.pack("<q", 1_000_000_000)
+        null_huge = root / "null_1e9.arrow"
+        null_huge.write_bytes(raw)
+        ns = cli("stats", null_huge)["stats"][0]
+        check("N-02 null stats count", ns["count"], 1_000_000_000)
+        check("N-02 null stats nulls", ns["nulls"], 1_000_000_000)
+        nq = cli("query", null_huge, "--where", "n == 1", "--sum", "n")
+        check("N-02 null query matched", nq["matched_count"], 0)
+        nsum = cli("query", null_huge, "--sum", "n", "--limit", "1")
+        check("N-02 null sum matched", nsum["matched_count"], 1_000_000_000)
+        check("N-02 null sum value", nsum["sum_value"], None)
+        print("Arrow N-02 Null column O(1) passed")

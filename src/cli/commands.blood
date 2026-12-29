@@ -1,9 +1,9 @@
 namespace bloodtable
 
-pub const VERSION_STR: str = "0.2.0"
+pub const VERSION_STR: str = "0.2.1"
 
 pub const HELP_TEXT: str = """
-bloodtable 0.2.0 — Local zero-TLS data engine, CLI, MCP server, and GPU VList viewer
+bloodtable 0.2.1 — Local zero-TLS data engine, CLI, MCP server, and GPU VList viewer
 
 Usage:
   bloodtable info    <file> [--table T] [--root DIR]... [--max-file-mb N] [--format table|tsv|json]

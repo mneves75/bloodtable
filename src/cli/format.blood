@@ -20,10 +20,18 @@ pub fn terminal_text(s: str) -> str {
     out.into_str_lossy()
 }
 
+priv fn table_cell(s: str) -> str {
+    s.replace("\n", "\\n").replace("\r", "")
+}
+
 /// Appends a strict RFC 8259 JSON-escaped string (with surrounding double quotes).
+/// Also escapes DEL (0x7F) and UTF-8 C1 controls (U+0080..=U+009F) to preserve exact
+/// decoded values while keeping raw terminal control sequences out of JSON output.
 pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let hex = "0123456789abcdef"
     out.push_byte('"')
-    for i in 0..s.len() {
+    let i = 0u64
+    while i < s.len() {
         let c = s.byte(i)
         if c == '"' {
             out.push_str("\\\"")
@@ -39,14 +47,20 @@ pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
             out.push_str("\\b")
         } else if c == 12u8 {
             out.push_str("\\f")
-        } else if c < 32u8 {
-            let hex = "0123456789abcdef"
+        } else if c < 32u8 || c == 127u8 {
             out.push_str("\\u00")
             out.push_byte(hex.byte((c / 16u8).to_u64()))
             out.push_byte(hex.byte((c % 16u8).to_u64()))
+        } else if c == 194u8 && i + 1u64 < s.len() && s.byte(i + 1u64) >= 128u8 && s.byte(i + 1u64) < 160u8 {
+            let n = s.byte(i + 1u64)
+            out.push_str("\\u00")
+            out.push_byte(hex.byte((n / 16u8).to_u64()))
+            out.push_byte(hex.byte((n % 16u8).to_u64()))
+            i += 1u64
         } else {
             out.push_byte(c)
         }
+        i += 1u64
     }
     out.push_byte('"')
 }
@@ -125,7 +139,9 @@ pub fn format_info(info: DatasetInfo, fmt: OutputFormat) -> str {
     if fmt is .Tsv {
         b.push_str("format\t${DatasetFormat.label(info.format)}\n")
         b.push_str("bytes\t${info.byte_len}\n")
-        b.push_str("table\t${info.table_name}\n")
+        b.push_str("table\t")
+        push_tsv_cell(mut b, info.table_name)
+        b.push_byte('\n')
         b.push_str("rows\t${rows_s}\n")
         b.push_str("cols\t${info.columns.len()}\n")
         for c in info.columns {
@@ -138,25 +154,25 @@ pub fn format_info(info: DatasetInfo, fmt: OutputFormat) -> str {
         return b.into_str_lossy()
     }
     b.push_str("format:     ${DatasetFormat.label(info.format)}\n")
-    b.push_str("path:       ${info.path}\n")
+    b.push_str("path:       ${table_cell(info.path)}\n")
     b.push_str("bytes:      ${info.byte_len}\n")
-    b.push_str("table:      ${info.table_name}\n")
+    b.push_str("table:      ${table_cell(info.table_name)}\n")
     b.push_str("rows:       ${rows_s}\n")
     if info.batch_count > 0u64 { b.push_str("batches:    ${info.batch_count}\n") }
     if info.row_group_count > 0u64 { b.push_str("row_groups: ${info.row_group_count}\n") }
     if info.tables.len() > 1u64 {
         b.push_str("targets:\n")
         for t in info.tables {
-            b.push_str("  - ${t.name} (${t.kind})\n")
+            b.push_str("  - ${table_cell(t.name)} (${table_cell(t.kind)})\n")
         }
     }
     b.push_str("columns (${info.columns.len()}):\n")
     for c in info.columns {
         let nl = if c.nullable { "nullable" } else { "required" }
-        b.push_str("  - ${c.name}: ${c.type_label} (${nl})\n")
+        b.push_str("  - ${table_cell(c.name)}: ${table_cell(c.type_label)} (${nl})\n")
     }
     if !info.note.is_empty() {
-        b.push_str("note:       ${info.note}\n")
+        b.push_str("note:       ${table_cell(info.note)}\n")
     }
     b.into_str_lossy()
 }
@@ -226,7 +242,7 @@ pub fn format_row_slice(fmt_lbl: str, sl: RowSlice, fmt: OutputFormat) -> str {
     }
     for ci in 0..ncols {
         if ci > 0u64 { b.push_str(" | ") }
-        let s = truncate_utf8(sl.columns[ci], widths[ci])
+        let s = truncate_utf8(table_cell(sl.columns[ci]), widths[ci])
         b.push_str(s)
         for _ in s.len()..widths[ci] { b.push_byte(' ') }
     }
@@ -240,7 +256,7 @@ pub fn format_row_slice(fmt_lbl: str, sl: RowSlice, fmt: OutputFormat) -> str {
         for ci in 0..ncols {
             if ci > 0u64 { b.push_str(" | ") }
             let raw = if ci < r.len() { r[ci] } else { "" }
-            let clean = raw.replace("\n", "\\n").replace("\r", "")
+            let clean = table_cell(raw)
             let s = truncate_utf8(clean, widths[ci])
             b.push_str(s)
             for _ in s.len()..widths[ci] { b.push_byte(' ') }
@@ -302,7 +318,7 @@ pub fn format_stats(fmt_lbl: str, stats: [ColumnStats], fmt: OutputFormat) -> st
     b.push_str("-------+------+-------+-------+-----+-----+----\n")
     for s in stats {
         let sm = match s.sum_value { .Some(v) => v.clone(), .None => "-" }
-        b.push_str("${s.name} | ${s.inferred_type} | ${s.count} | ${s.nulls} | ${s.min_value} | ${s.max_value} | ${sm}\n")
+        b.push_str("${table_cell(s.name)} | ${table_cell(s.inferred_type)} | ${s.count} | ${s.nulls} | ${table_cell(s.min_value)} | ${table_cell(s.max_value)} | ${table_cell(sm)}\n")
     }
     b.into_str_lossy()
 }
@@ -350,10 +366,10 @@ pub fn format_query(q: QueryResult, fmt: OutputFormat) -> str {
     } else if fmt is .Table {
         b.push_str("matched: ${q.matched_count}\n")
         if q.sum_column is .Some(sc) && q.sum_value is .Some(sv) {
-            b.push_str("sum(${sc}): ${sv}\n")
+            b.push_str("sum(${table_cell(sc)}): ${table_cell(sv)}\n")
         }
         if !q.note.is_empty() {
-            b.push_str("note: ${q.note}\n")
+            b.push_str("note: ${table_cell(q.note)}\n")
         }
     }
     b.into_str_lossy()

@@ -147,10 +147,26 @@ if __name__ == "__main__":
             run(command, db, flag, value, status=2)
         run("mcp", "--root", root, "--allow-any-path", status=2)
         controls = root / "controls.csv"
-        controls.write_text("name\nA\x1bB\n")
+        controls.write_bytes(b"name\nA\x1bB\x7fC\xc2\x9bD\n")
         for fmt in ("table", "tsv"):
-            assert "\x1b" not in run("head", controls, "--format", fmt)
-        assert run("head", controls, "--format", "json")["rows"] == [["A\x1bB"]]
+            out = run("head", controls, "--format", fmt)
+            assert "\x1b" not in out and "\x7f" not in out and "\x9b" not in out
+        raw_json = subprocess.run([BIN, "head", controls, "--format", "json"], capture_output=True, text=True, timeout=10, check=True).stdout
+        assert "\x1b" not in raw_json and "\x7f" not in raw_json and "\x9b" not in raw_json
+        assert json.loads(raw_json)["rows"] == [["A\x1bB\x7fC\x9bD"]]
+        # F-02: SQLite table name with newline/tab must not forge TSV lines
+        f02_db = root / "f02.sqlite"
+        with closing(sqlite3.connect(f02_db)) as conn:
+            conn.execute('CREATE TABLE "bad\nline\ttab" (x TEXT)')
+            conn.execute('INSERT INTO "bad\nline\ttab" VALUES ("ok")')
+            conn.commit()
+        tsv_info = run("info", f02_db, "--format", "tsv")
+        assert "\ntable\tbad line tab\n" in tsv_info
+        tbl_info = run("info", f02_db, "--format", "table")
+        assert "table:      bad\\nline\ttab\n" in tbl_info
+        # F-01: bench-ui stderr must escape ESC from path names
+        esc_err = subprocess.run([BIN, "bench-ui", root / "missing\x1bname.csv"], capture_output=True, text=True, timeout=10)
+        assert esc_err.returncode != 0 and "\x1b" not in esc_err.stderr
         pages(root)
         print("CLI options, CSV and TSV passed")
         for modern in (False, True):

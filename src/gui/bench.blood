@@ -102,19 +102,19 @@ pub fn run_gui_bench(
     let t_start = std.perf.now_ns()
     let resolved = scope.check_path(raw_path) catch {
         BloodTableError { kind, message } => {
-            std.sys.Stdio.eprintln("error [${ErrorKind.label(kind)}]: ${message}")
+            std.sys.Stdio.eprintln(terminal_text("error [${ErrorKind.label(kind)}]: ${message}"))
             return 1u8
         }
     }
     let raw = read_file_bounded_nofollow(resolved, budget) catch {
         BloodTableError { kind, message } => {
-            std.sys.Stdio.eprintln("error [${ErrorKind.label(kind)}]: ${message}")
+            std.sys.Stdio.eprintln(terminal_text("error [${ErrorKind.label(kind)}]: ${message}"))
             return 1u8
         }
     }
     let fmt = detect_format(resolved, raw.view_of()) catch {
         BloodTableError { kind, message } => {
-            std.sys.Stdio.eprintln("error [${ErrorKind.label(kind)}]: ${message}")
+            std.sys.Stdio.eprintln(terminal_text("error [${ErrorKind.label(kind)}]: ${message}"))
             return 1u8
         }
     }
@@ -125,10 +125,10 @@ pub fn run_gui_bench(
     let data = std.bytes.Bytes.into_vec(move raw)
     let t_read = std.perf.now_ns()
     let key = std.crypto.SipKey.random() catch {
-        e => { std.sys.Stdio.eprintln("bench key error: ${e}"); return 1u8 }
+        e => { std.sys.Stdio.eprintln(terminal_text("bench key error: ${e}")); return 1u8 }
     }
     let ds = CsvDataset.from_owned(resolved, move data, fmt, budget, key) catch {
-        BloodTableError { kind, message } => { std.sys.Stdio.eprintln("bench csv error: ${message}"); return 1u8 }
+        BloodTableError { kind, message } => { std.sys.Stdio.eprintln(terminal_text("bench csv error: ${message}")); return 1u8 }
     }
     let t_idx = std.perf.now_ns()
     let rc = ds.row_count
@@ -137,7 +137,7 @@ pub fn run_gui_bench(
         return 1u8
     }
     let gui = gui_build_state_from_csv(resolved, move ds, scope, budget) catch {
-        BloodTableError { message, .. } => { std.sys.Stdio.eprintln("bench page error: ${message}"); return 1u8 }
+        BloodTableError { message, .. } => { std.sys.Stdio.eprintln(terminal_text("bench page error: ${message}")); return 1u8 }
     }
     let state = BenchState {
         gui,
@@ -222,7 +222,7 @@ pub fn run_gui_bench(
                         state.pending_scroll = false
                         gui_scroll(mut state.gui, 420.0) catch {
                             BloodTableError { message, .. } => {
-                                std.sys.Stdio.eprintln("bench page error: ${message}")
+                                std.sys.Stdio.eprintln(terminal_text("bench page error: ${message}"))
                                 return 1u8
                             }
                         }
