@@ -1,5 +1,7 @@
 # BloodTable
 
+[![BloodPkg](https://bloodpkg.org/badge/mneves75/bloodtable.svg)](https://bloodpkg.org/pkg/mneves75/bloodtable/)
+
 Local, zero-credential, zero-TLS data engine, CLI, MCP stdio server, and native GPU `VList` viewer written in [Blood](https://blood-lang.org) (`0.0.25`).
 
 Use the [macOS arm64 release](https://github.com/mneves75/bloodtable/releases) or build from the locked Blood packages below. One executable serves the CLI, a read-only MCP server over standard I/O, and a native viewer. The application has no network, TLS or account setup.
