@@ -1,6 +1,6 @@
 # BloodTable
 
-Local, zero-credential, zero-TLS data engine, CLI, MCP stdio server, and native GPU `VList` viewer written in [Blood](https://blood-lang.org) (`0.0.25`).
+Local, zero-credential, zero-TLS data engine, CLI, MCP stdio server, and native GPU `VList` viewer written in [Blood](https://blood-lang.org) (`0.0.27`).
 
 Use the [macOS arm64 release](https://github.com/mneves75/bloodtable/releases) or build from the locked Blood packages below. One executable serves the CLI, a read-only MCP server over standard I/O, and a native viewer. The application has no network, TLS or account setup.
 
@@ -15,7 +15,7 @@ Use the [macOS arm64 release](https://github.com/mneves75/bloodtable/releases) o
 | `query --sql` | Unsupported | Read-only single-stmt (row + time cap) | Unsupported | Unsupported | Unsupported |
 | `open` (GPU `VList` GUI) | Full virtualized grid | Full + table switcher | Full + column paging | Schema, stats and filtered integer sum | Unsupported |
 
-> **Why Parquet row browsing is deferred to v1.1:** Blood `0.0.25`'s `pkg/parquet` exposes fast flat-schema metadata, exact stats, integer sums, and row-group-pruned `filter_sum`, while its internal page/encoding decoders are private and nested schemas fail closed (`Error.UnsupportedSchema`). General nested Parquet row-page decoding is planned for v1.1.
+> **Why Parquet row browsing is deferred to v1.1:** Blood `0.0.27`'s `pkg/parquet` exposes fast flat-schema metadata, exact stats, integer sums, and row-group-pruned `filter_sum`, while its internal page/encoding decoders are private and nested schemas fail closed (`Error.UnsupportedSchema`). General nested Parquet row-page decoding is planned for v1.1.
 
 ## Quick Start
 
@@ -64,7 +64,7 @@ The [paired measurements](plans/results.md) cover elapsed time, peak resident me
 
 - **Capability boundary:** `package.blood` excludes `.Net`, `.Process`, and `.Db`, and does not depend on `ui.desktop` (`otool -L out/bloodtable` links zero `Security.framework` / TLS / network libraries).
 - **Root confinement & symlinks:** MCP confines paths via `std.path.resolve` + `std.path.is_under_in`. Flat-file reads use nonblocking, no-follow descriptors and a checked length. A short read, growth or changed metadata interrupts the load. SQLite `lstat`-checks main DB and existing `-wal`/`-shm`/`-journal` sidecars before opening. *Known OS-primitive limit:* Blood `std.sys.Fs` does not expose `openat2`/`O_BENEATH`, so intermediate-directory symlink swaps by a concurrent local writer inside `--root` cannot be eliminated in pure Blood.
-- **Read-only SQLite:** Opens exclusively via `bsqlite.Database.open_with_key` (random `SipKey`) with `Database.prepare` (single statement) + `Statement.step` enforcing row cap, `max_sqlite_columns = 256`, running `max_result_bytes` (`4 MiB` CLI / `512 KiB` MCP), and `max_sql_time_ms` (`5000 ms`) **between step calls** (`bsqlite` `0.0.25` exposes no mid-step progress/interrupt callback). Views are never auto-selected or auto-counted. Note: opening a WAL-mode database in `bsqlite` maps `-shm`, so WAL databases require a writable directory even for read-only inspection.
+- **Read-only SQLite:** Opens exclusively via `bsqlite.Database.open_with_key` (random `SipKey`) with `Database.prepare` (single statement) + `Statement.step` enforcing row cap, `max_sqlite_columns = 256`, running `max_result_bytes` (`4 MiB` CLI / `512 KiB` MCP), and `max_sql_time_ms` (`5000 ms`) **between step calls** (`bsqlite` exposes no mid-step progress/interrupt callback). Views are never auto-selected or auto-counted. Note: opening a WAL-mode database in `bsqlite` maps `-shm`, so WAL databases require a writable directory even for read-only inspection.
 - **Aggregate budgets (v1 in-memory bounded):** `max_file_bytes = 256 MiB` default (ceiling `512 MiB` via `--max-file-mb`, also enforced on SQLite main DB and sidecars), `max_rows_cli = 1000`, `max_rows_mcp = 200`, `max_sqlite_columns = 256`, `max_result_bytes = 4 MiB` (`512 KiB` MCP), `max_mcp_message_bytes = 4 MiB`, `max_mcp_response_bytes = 512 KiB`, `max_cell_bytes = 4096`, Arrow `IpcReadOptions { max_message_bytes: 64 MiB, max_decompressed_bytes: 256 MiB }`.
 - **Untrusted keys:** Column lookup maps use `std.SecureMap` (SipHash).
 

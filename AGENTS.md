@@ -1,11 +1,11 @@
 # BloodTable Agent Guidelines
 
-BloodTable is a cross-platform (macOS + Linux) local data engine, CLI, MCP stdio server, and native GPU `VList` viewer written in Blood (`0.0.25`).
+BloodTable is a cross-platform (macOS + Linux) local data engine, CLI, MCP stdio server, and native GPU `VList` viewer written in Blood (`0.0.27`).
 
 ## Non-Negotiable Invariants
 
 - **100% local-file-only in v1:** zero network, zero TLS, zero credentials/accounts. `package.blood` `caps` must NOT include `.Net`, `.Process`, or `.Db`, and must NOT depend on `ui.desktop` (avoids linking `Security.framework`/Keychain).
-- **Blood `0.0.25` toolchain:** ensure `export PATH="$HOME/.blood/bin:$PATH"`.
+- **Blood `0.0.27` toolchain:** ensure `export PATH="$HOME/.blood/bin:$PATH"`.
 - **Untrusted input safety:** use `std.SecureMap` for untrusted keys, enforce `SafetyBudget` limits on reads/allocations/responses, reject symlink escapes outside `--root`, and fail closed with typed errors on malformed/corrupt inputs.
 - **No fabricated metrics:** benchmark numbers in `README.md` must come from measured runs on a visible Retina window (never headless/hidden estimates).
 - **No `/* */` comments** in `.blood` files; use `//` or `///`.

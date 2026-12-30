@@ -2,6 +2,10 @@
 
 All notable changes to BloodTable are documented in this file.
 
+## [Unreleased]
+
+- Migrated toolchain and locked packages (`20` dependencies) from Blood `0.0.25` to `0.0.27` (`#fcb6d629`, store vintage `#b6a0044a`) on branch `feat/blood-0.0.27`: added required `.Random` capability to `bsqlite` in `package.blood` and replaced removed `arrow.UInt64Builder`/`Int64Builder` test constructors with `arrow.PrimitiveBuilder.with_capacity<u64|i64>` in `src/engine/arrow_tests.blood`. Verified locked on macOS 27.3.1 arm64: `blood check --frozen` ok, `blood lint --frozen` exit `0` (`1` advice: `large_copy_struct` on `SafetyBudget`), `26/26` native Blood tests passing, hardened-runtime release binary (`7,776,391 B`) built and signed, and `python3 scripts/verify.py` passing CLI, CSV/TSV, and MCP (`2025-11-25` and `2026-07-28`). `verify_formats.py` (requires PyArrow 27), GUI Retina benchmark, and Linux build were not re-run.
+
 ## [0.2.1] - 2026-12-29
 
 - Escape terminal control sequences on `open` and `bench-ui` stderr errors (`F-01`).
